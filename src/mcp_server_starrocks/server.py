@@ -42,13 +42,14 @@ from starlette.middleware import Middleware
 from .db_client import (
     get_db_client,
     reset_db_connections,
+    close_db_connections,
     ResultSet,
     PerfAnalysisInput,
     validate_sql_identifier,
     validate_proc_path,
     validate_query_uuid,
 )
-from .db_summary_manager import get_db_summary_manager
+from .db_summary_manager import DatabaseSummaryManager, get_db_summary_manager
 from .query_profile_analytics import (
     QueryProfileAnalyticsTools,
     format_slow_query_analysis,
@@ -323,9 +324,11 @@ def _get_table_details(db_name, table_name, limit=None):
                 output_lines.append(f"Error getting sample rows for {full_table_name}: {sample_result.error_message}")
 
     overview_string = "\n".join(output_lines)
-    # Update cache even if there were partial errors, so we cache the error message too
-    cache_key = (db_name, table_name)
-    global_table_overview_cache[cache_key] = overview_string
+    # Update cache even if there were partial errors, so we cache the error message too.
+    # Not with per-user OAuth2 logins: the cache is shared by every session.
+    if not db_client.oauth2_enabled:
+        cache_key = (db_name, table_name)
+        global_table_overview_cache[cache_key] = overview_string
     return overview_string
 
 
@@ -819,9 +822,12 @@ def db_summary(
             return "Error: Database name not provided and no default database is set."
         
         # Use the database summary manager. Its cache is shared by every session, so with
-        # per-user OAuth2 logins it is refreshed on each call to only show what the caller can see.
-        summary = db_summary_manager.get_database_summary(
-            db_name, limit=limit, refresh=refresh or db_client.oauth2_enabled)
+        # per-user OAuth2 logins each call gets a private one that only holds what the caller
+        # can see, and is dropped afterwards.
+        if db_client.oauth2_enabled:
+            summary = DatabaseSummaryManager(db_client).get_database_summary(db_name, limit=limit, refresh=True)
+        else:
+            summary = db_summary_manager.get_database_summary(db_name, limit=limit, refresh=refresh)
         logger.info(f"Database summary completed for {db_name}")
         return summary
         
@@ -957,6 +963,7 @@ async def main():
     finally:
         # Stop connection health checker when server shuts down
         stop_connection_health_checker()
+        close_db_connections()
 
 
 if __name__ == "__main__":

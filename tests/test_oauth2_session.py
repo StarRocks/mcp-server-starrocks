@@ -9,6 +9,8 @@ Run with: pytest tests/test_oauth2_session.py -v
 """
 
 import os
+import time
+import threading
 import contextlib
 import pytest
 from unittest.mock import patch
@@ -289,3 +291,160 @@ class TestDBClientOAuth2Mode:
 
 def client_message_has(message, text):
     return message.startswith("Error") and text in message
+
+
+class TestConnectionNotClosedUnderStatement:
+    """Review point 2: a connection is only closed when no statement is running on it."""
+
+    def _manager(self, idle_timeout=60):
+        manager = OAuth2SessionManager(connect_params={}, idle_timeout=idle_timeout)
+        manager._connect = FakeConnection
+        return manager
+
+    def test_eviction_skips_a_session_running_a_statement(self):
+        manager = self._manager()
+        session = manager.start("a", "alice")
+        session.last_used -= 120
+        with session.lock:  # a long statement is running
+            manager.evict_idle()
+            assert manager.get("a") is session
+            assert not session.conn.closed
+
+    def test_eviction_rechecks_last_used_under_the_lock(self):
+        manager = self._manager()
+        session = manager.start("a", "alice")
+        session.last_used -= 120
+        real_acquire = session.lock.acquire
+
+        def acquire_after_statement_finished(*args, **kwargs):
+            got = real_acquire(*args, **kwargs)
+            session.last_used = time.time()  # the statement ended just before eviction got the lock
+            return got
+        session.lock = type("L", (), {"acquire": staticmethod(acquire_after_statement_finished),
+                                      "release": session.lock.release})()
+        manager.evict_idle()
+        assert not session.conn.closed
+
+    def test_logout_waits_for_running_statement(self):
+        manager = self._manager()
+        session = manager.start("a", "alice")
+        statement_running, closed = threading.Event(), threading.Event()
+
+        def long_statement():
+            with session.lock:
+                statement_running.set()
+                time.sleep(0.3)
+                assert not session.conn.closed  # still open while the statement runs
+
+        worker = threading.Thread(target=long_statement)
+        worker.start()
+        statement_running.wait()
+        logout = threading.Thread(target=lambda: (manager.end("a"), closed.set()))
+        logout.start()
+        assert not closed.wait(0.1)
+        worker.join()
+        logout.join()
+        assert session.conn.closed and closed.is_set()
+
+    def test_new_login_waits_before_closing_the_previous_one(self):
+        manager = self._manager()
+        first = manager.start("a", "alice")
+        with first.lock:
+            replaced = threading.Thread(target=manager.start, args=("a", "bob"))
+            replaced.start()
+            time.sleep(0.1)
+            assert not first.conn.closed
+        replaced.join()
+        assert first.conn.closed and manager.get("a").user == "bob"
+
+    def test_last_used_is_refreshed_after_the_statement(self):
+        with oauth2_env(STARROCKS_AUTH_MODE="oauth2"):
+            client = DBClient()
+        client._oauth2._connect = FakeConnection
+        with patch("src.mcp_server_starrocks.db_client.current_mcp_session_key", return_value=None):
+            client.oauth2_login("alice", "s1")
+            session = client._oauth2.get("s1")
+            session.conn.signed_in = True
+            started = time.time() - 10  # used a while ago, but not yet idle
+            session.last_used = started
+            assert client.execute("select 1", session_id="s1").success
+        assert session.last_used > started + 5
+
+    def test_call_after_logout_reports_closed_login(self):
+        with oauth2_env(STARROCKS_AUTH_MODE="oauth2"):
+            client = DBClient()
+        client._oauth2._connect = FakeConnection
+        with patch("src.mcp_server_starrocks.db_client.current_mcp_session_key", return_value=None):
+            client.oauth2_login("alice", "s1")
+            session = client._oauth2.get("s1")
+            session.conn.signed_in = True
+            session.conn.closed = True  # closed by a logout while this call waited for the lock
+            result = client.execute("select 1", session_id="s1")
+        assert not result.success and "oauth2_login" in result.error_message
+        assert client._oauth2.get("s1") is None
+
+
+class TestShutdownAndReset:
+    """Review point 3: logins close on shutdown, but not on another call's error recovery."""
+
+    def _client(self):
+        with oauth2_env(STARROCKS_AUTH_MODE="oauth2"):
+            client = DBClient()
+        client._oauth2._connect = FakeConnection
+        return client
+
+    def test_reset_connections_keeps_logins(self):
+        client = self._client()
+        with patch("src.mcp_server_starrocks.db_client.current_mcp_session_key", return_value=None):
+            client.oauth2_login("alice", "s1")
+            client.oauth2_login("bob", "s2")
+        client.reset_connections()
+        assert not client._oauth2.get("s1").conn.closed
+        assert not client._oauth2.get("s2").conn.closed
+
+    def test_close_ends_every_login(self):
+        client = self._client()
+        with patch("src.mcp_server_starrocks.db_client.current_mcp_session_key", return_value=None):
+            client.oauth2_login("alice", "s1")
+            client.oauth2_login("bob", "s2")
+        conns = [client._oauth2.get(k).conn for k in ("s1", "s2")]
+        client.close()
+        assert all(c.closed for c in conns)
+        assert client._oauth2.get("s1") is None and client._oauth2.get("s2") is None
+
+
+class TestSummaryIsolation:
+    """Review point 1: in oauth2 mode db_summary never reads another user's cached tables."""
+
+    def test_each_call_uses_a_private_summary_manager(self):
+        from src.mcp_server_starrocks import server
+        seen = []
+
+        def fake_summary(self, database, limit=10000, refresh=False):
+            seen.append((id(self), refresh))
+            self.table_cache[(database, f"t{len(seen)}")] = object()
+            return f"tables={sorted(k[1] for k in self.table_cache)}"
+
+        with patch.object(server.db_client, "_oauth2", object()), \
+                patch.object(server.DatabaseSummaryManager, "get_database_summary", fake_summary):
+            first = server.db_summary("hedgefund")
+            second = server.db_summary("hedgefund")
+        assert first == "tables=['t1']" and second == "tables=['t2']"
+        assert seen[0][0] != id(server.db_summary_manager) and all(r for _, r in seen)
+        assert not server.db_summary_manager.table_cache
+
+    def test_password_mode_keeps_the_shared_manager(self):
+        from src.mcp_server_starrocks import server
+        with patch.object(server.db_summary_manager, "get_database_summary", return_value="shared") as shared:
+            assert server.db_summary("hedgefund") == "shared"
+        shared.assert_called_once_with("hedgefund", limit=10000, refresh=False)
+
+    def test_table_details_are_not_cached_in_oauth2_mode(self):
+        from src.mcp_server_starrocks import server
+        from src.mcp_server_starrocks.db_client import ResultSet
+        server.global_table_overview_cache.clear()
+        with patch.object(server.db_client, "_oauth2", object()), \
+                patch.object(server.db_client, "execute",
+                             return_value=ResultSet(success=True, column_names=["c"], rows=[[0]])):
+            server._get_table_details("hedgefund", "fact_trade")
+        assert not server.global_table_overview_cache

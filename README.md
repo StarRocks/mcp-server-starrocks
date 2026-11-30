@@ -399,12 +399,12 @@ How it works: the `oauth2_login` tool opens a connection as the given user, and 
 - `STARROCKS_AUTH_MODE`: (Optional) `password` (default, the single shared account described above) or `oauth2`. `oauth2` is not supported together with Arrow Flight SQL.
 - `STARROCKS_USER`: (Optional in this mode) Default user for `oauth2_login`. When set, the first tool call of a session also starts the login and returns the URL.
 - `STARROCKS_OAUTH2_SESSION_SCOPE`: (Optional) `session` (default) keeps one login per MCP session. `server` keeps a single login for the whole server, for a personal server on stdio or behind your own access control; every client of the server then acts as that user.
-- `STARROCKS_OAUTH2_IDLE_TIMEOUT`: (Optional) Seconds after which an unused login is closed. Defaults to `3600`.
+- `STARROCKS_OAUTH2_IDLE_TIMEOUT`: (Optional) Seconds after which an unused login is closed, counted from the end of its last statement. A login with a statement running is never closed, and a logout waits for it. Defaults to `3600`. All logins are closed on server shutdown.
 
 Notes:
 
 - A login belongs to one connection, so in this mode each session uses a dedicated connection instead of the pool, and its calls run one at a time. `STARROCKS_POOL_SIZE` does not apply.
-- The table overview and database summary caches are shared by all sessions, so in this mode they are bypassed and every call reads with the caller's own login.
+- The table overview and database summary caches are shared by all sessions, so in this mode they are neither read nor written: every call reads with the caller's own login and keeps nothing afterwards.
 - MCP clients on the stateless `2026-07-28` protocol have no session to keep a login in when connecting over HTTP without authentication; such calls are refused with an explanation. Use stdio, a client on a handshake-era protocol version, or `STARROCKS_OAUTH2_SESSION_SCOPE=server`.
 - Only open sign-in links you requested yourself. A StarRocks authorization URL is bound to the connection that asked for it, not to the browser that opens it: whoever started the login gets the session once the named user signs in. Keep an `oauth2` server on localhost or behind your own access control, since anyone who can reach it can start a login under any user name.
 - Each authorization URL is single-use and expires after the FE's `oauth2_connect_wait_timeout` (300 seconds by default). Refreshing the browser's success page re-sends the used code and shows `invalid_grant`; the login has already succeeded.

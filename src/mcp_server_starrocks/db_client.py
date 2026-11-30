@@ -31,6 +31,7 @@ from .secret_resolver import resolve_password
 from .oauth2_session import (
     OAuth2SessionManager,
     NoStableMCPSession,
+    _close_quietly,
     current_mcp_session_key,
     extract_login_url,
 )
@@ -616,17 +617,27 @@ class DBClient:
             if session is None:
                 raise OAuth2LoginRequired(message)
         with session.lock:
+            # A logout, a new login or idle eviction may have closed this login while waiting.
+            if not session.conn.is_connected():
+                self._oauth2.discard(key, session)
+                raise OAuth2LoginRequired(
+                    f"The StarRocks login of user '{session.user}' was closed. Call oauth2_login again.")
             try:
                 signed_in = session.conn.finish_login()
             except MySQLError as e:
-                self._oauth2.end(key)
+                self._oauth2.discard(key, session)
+                _close_quietly(session.conn)
                 raise OAuth2LoginRequired(
                     f"Lost the StarRocks connection of user '{session.user}' ({e}). Call oauth2_login again.")
             if not signed_in:
                 raise OAuth2LoginRequired(session.login_required_message())
-            yield session.conn
-            if not session.conn.is_connected():
-                self._oauth2.end(key)
+            try:
+                yield session.conn
+            finally:
+                # Idle time counts from the end of the last statement, not its start.
+                session.last_used = time.time()
+                if not session.conn.is_connected():
+                    self._oauth2.discard(key, session)
 
     def _execute(self, conn, statement: str, params=None, return_format:str="raw") -> ResultSet:
         cursor = None
@@ -927,8 +938,19 @@ class DBClient:
                     pass
 
     def reset_connections(self):
-        """Public method to reset all connections."""
+        """Public method to reset all connections.
+
+        Tools call this to recover from an unexpected error. OAuth2 logins are left alone: each
+        belongs to one user, who would otherwise be signed out by another user's failed call.
+        A broken login is dropped by the call that finds it, and ``close()`` ends them all.
+        """
         self._reset_connection()
+
+    def close(self):
+        """Close every connection, including OAuth2 logins, for server shutdown."""
+        self._reset_connection()
+        if self._oauth2 is not None:
+            self._oauth2.close_all()
 
 
 # Global singleton instance
@@ -948,3 +970,10 @@ def reset_db_connections():
     global _db_client_instance
     if _db_client_instance is not None:
         _db_client_instance.reset_connections()
+
+
+def close_db_connections():
+    """Close all database connections, including OAuth2 logins (for server shutdown)."""
+    global _db_client_instance
+    if _db_client_instance is not None:
+        _db_client_instance.close()

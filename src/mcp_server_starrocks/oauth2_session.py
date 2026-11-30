@@ -125,9 +125,15 @@ class OAuth2GatedConnection(MySQLConnection):
 class OAuth2Session:
     user: str
     conn: OAuth2GatedConnection
-    # One connection per session, so statements of a session run one at a time.
+    # One connection per session, so statements of a session run one at a time. Whoever
+    # closes the connection takes this lock too, so it is never closed under a running statement.
     lock: threading.Lock = field(default_factory=threading.Lock)
     last_used: float = field(default_factory=time.time)
+
+    def close(self) -> None:
+        """Close the connection once no statement is running on it."""
+        with self.lock:
+            _close_quietly(self.conn)
 
     def login_required_message(self) -> str:
         return (f"StarRocks OAuth2 login required for user '{self.user}'. "
@@ -153,7 +159,7 @@ class OAuth2SessionManager:
             previous = self._sessions.get(key)
             self._sessions[key] = session
         if previous is not None:
-            _close_quietly(previous.conn)
+            previous.close()
         self.evict_idle()
         logger.info(f"Started OAuth2 session for user '{user}'")
         return session
@@ -166,28 +172,50 @@ class OAuth2SessionManager:
             session.last_used = time.time()
         return session
 
-    def end(self, key: str) -> Optional[OAuth2Session]:
-        with self._lock:
-            session = self._sessions.pop(key, None)
+    def end(self, key: str, session: Optional[OAuth2Session] = None) -> Optional[OAuth2Session]:
+        """Remove the login of ``key`` and close its connection, waiting for a running statement.
+
+        With ``session``, only that login is removed: one that replaced it in the meantime stays.
+        The caller must not hold ``session.lock``; see ``discard``.
+        """
+        session = self.discard(key, session)
         if session is not None:
-            _close_quietly(session.conn)
+            session.close()
         return session
+
+    def discard(self, key: str, session: Optional[OAuth2Session] = None) -> Optional[OAuth2Session]:
+        """Remove the login of ``key`` without closing it, for a caller that holds its lock."""
+        with self._lock:
+            current = self._sessions.get(key)
+            if current is None or (session is not None and current is not session):
+                return None
+            return self._sessions.pop(key)
 
     def evict_idle(self) -> None:
         cutoff = time.time() - self._idle_timeout
         with self._lock:
-            stale = [k for k, s in self._sessions.items() if s.last_used < cutoff]
-            evicted = [self._sessions.pop(k) for k in stale]
-        for session in evicted:
-            logger.info(f"Closing idle OAuth2 session of user '{session.user}'")
-            _close_quietly(session.conn)
+            stale = [(k, s) for k, s in self._sessions.items() if s.last_used < cutoff]
+        for key, session in stale:
+            # A session whose lock is held is running a statement: it is not idle.
+            if not session.lock.acquire(blocking=False):
+                continue
+            try:
+                with self._lock:
+                    if self._sessions.get(key) is not session or session.last_used >= cutoff:
+                        continue
+                    del self._sessions[key]
+                logger.info(f"Closing idle OAuth2 session of user '{session.user}'")
+                _close_quietly(session.conn)
+            finally:
+                session.lock.release()
 
     def close_all(self) -> None:
+        """Close every login, for server shutdown. Waits for running statements."""
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
         for session in sessions:
-            _close_quietly(session.conn)
+            session.close()
 
 
 def _close_quietly(conn) -> None:
