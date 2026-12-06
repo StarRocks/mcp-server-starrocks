@@ -35,6 +35,13 @@ from .oauth2_session import (
     current_mcp_session_key,
     extract_login_url,
 )
+from .impersonation import (
+    CallerMapping,
+    ImpersonationError,
+    ImpersonationManager,
+    current_caller,
+)
+from loguru import logger
 
 
 # JavaScript Number.MAX_SAFE_INTEGER (2^53 - 1)
@@ -392,8 +399,30 @@ class DBClient:
                 connect_params={k: v for k, v in self.connection_params.items() if k not in excluded},
                 idle_timeout=int(os.getenv('STARROCKS_OAUTH2_IDLE_TIMEOUT', '3600')),
             )
-        elif auth_mode != 'password':
-            raise ValueError("STARROCKS_AUTH_MODE must be 'password' or 'oauth2'")
+        # STARROCKS_AUTH_MODE=impersonate: the configured account must hold IMPERSONATE on the
+        # callers; each call runs as the user named by the caller's MCP access token.
+        self._impersonation = None
+        if auth_mode == 'impersonate':
+            if self.enable_arrow_flight_sql:
+                raise ValueError("STARROCKS_AUTH_MODE=impersonate is not supported with Arrow Flight SQL "
+                                 "(STARROCKS_FE_ARROW_FLIGHT_SQL_PORT); use the MySQL protocol.")
+            self._caller_mapping = CallerMapping(
+                claim=os.getenv('STARROCKS_IMPERSONATE_CLAIM', 'preferred_username').strip(),
+                strip_domain=os.getenv('STARROCKS_IMPERSONATE_STRIP_DOMAIN', 'false').strip().lower()
+                in ('true', '1', 'yes'),
+                user_pattern=os.getenv('STARROCKS_IMPERSONATE_USER_PATTERN') or CallerMapping.user_pattern,
+            )
+            # No 'database': STARROCKS_DB belongs to the service account (see _impersonated_target_db).
+            excluded = {'database', 'pool_size', 'pool_name', 'pool_reset_session'}
+            self._impersonation = ImpersonationManager(
+                connect_params=lambda: {k: v for k, v in self._get_connection_params().items()
+                                        if k not in excluded},
+                idle_timeout=int(os.getenv('STARROCKS_IMPERSONATE_IDLE_TIMEOUT', '3600')),
+                external=os.getenv('STARROCKS_IMPERSONATE_EXTERNAL', 'false').strip().lower()
+                in ('true', '1', 'yes'),
+            )
+        elif auth_mode not in ('password', 'oauth2'):
+            raise ValueError("STARROCKS_AUTH_MODE must be 'password', 'oauth2' or 'impersonate'")
 
         # MySQL connection pool
         self._connection_pool = None
@@ -560,6 +589,15 @@ class DBClient:
     @property
     def oauth2_enabled(self) -> bool:
         return self._oauth2 is not None
+
+    @property
+    def impersonation_enabled(self) -> bool:
+        return self._impersonation is not None
+
+    @property
+    def per_user_enabled(self) -> bool:
+        """True when calls run as different StarRocks users, so nothing may be shared between them."""
+        return self.oauth2_enabled or self.impersonation_enabled
 
     def _oauth2_session_key(self, session_id: Optional[str]) -> Optional[str]:
         """Key of the login to use: the client of the MCP request being served.
@@ -786,6 +824,9 @@ class DBClient:
                 pandas=pandas_df
             )
 
+        if self._impersonation is not None:
+            return self._execute_impersonated(statement, self._impersonated_target_db(session_id, db),
+                                              return_format)
         target_db = self._resolve_target_db(session_id, db)
         if self._oauth2 is not None:
             return self._execute_oauth2(statement, target_db, return_format, session_id)
@@ -856,8 +897,72 @@ class DBClient:
         except OAuth2LoginRequired as e:
             return ResultSet(success=False, error_message=str(e))
 
+    def _impersonated_target_db(self, session_id: Optional[str], db_param: Optional[str]) -> Optional[str]:
+        """Database to USE for an impersonated call: explicit param, else the session default.
+
+        The global STARROCKS_DB default is skipped: it was chosen for the service account, and
+        the caller may not be allowed to USE it even when its query never needs it.
+        """
+        if db_param:
+            return db_param
+        if session_id:
+            with self._session_dbs_lock:
+                return self._session_default_dbs.get(session_id)
+        return None
+
+    @contextmanager
+    def _impersonated_connection(self):
+        """Yield (connection, user) running as the caller, or raise ImpersonationError."""
+        user = current_caller(self._caller_mapping)
+        try:
+            session = self._impersonation.acquire(user)
+        except MySQLError as e:
+            raise ImpersonationError(f"Could not run as StarRocks user '{user}': {e}")
+        with session.lock:
+            # Idle eviction may have closed this connection while waiting for the lock.
+            if not session.conn.is_connected():
+                self._impersonation.discard_session(session)
+                raise ImpersonationError(
+                    f"The StarRocks connection of user '{user}' was closed; retry the call.")
+            try:
+                yield session.conn, user
+            finally:
+                session.last_used = time.time()
+                if not session.conn.is_connected():
+                    self._impersonation.discard_session(session)
+
+    def _execute_impersonated(self, statement: str, target_db: Optional[str],
+                              return_format: str) -> ResultSet:
+        try:
+            if target_db:
+                validate_sql_identifier(target_db, "database")
+            with self._impersonated_connection() as (conn, user):
+                logger.info(f"Running as StarRocks user '{user}': {statement[:100]}"
+                            f"{'...' if len(statement) > 100 else ''}")
+                if target_db:
+                    use_result = self._execute(conn, f"USE `{target_db}`")
+                    if not use_result.success:
+                        return ResultSet(
+                            success=False,
+                            error_message=f"Error switching to database '{target_db}': {use_result.error_message}",
+                            execution_time=0
+                        )
+                return self._execute(conn, statement, None, return_format)
+        except (ImpersonationError, ValueError) as e:
+            return ResultSet(success=False, error_message=str(e))
+
     def collect_perf_analysis_input(self, query: str, db: Optional[str] = None,
                                     session_id: Optional[str] = None) -> PerfAnalysisInput:
+        if self._impersonation is not None:
+            target_db = self._impersonated_target_db(session_id, db)
+            try:
+                if target_db:
+                    validate_sql_identifier(target_db, "database")
+                with self._impersonated_connection() as (conn, user):
+                    logger.info(f"Collecting query profile as StarRocks user '{user}'")
+                    return self._collect_perf_analysis_input_locked(query, target_db, conn)
+            except (ImpersonationError, ValueError) as e:
+                return {"error_message": str(e)}
         target_db = self._resolve_target_db(session_id, db)
         if self._oauth2 is not None:
             try:
@@ -873,7 +978,7 @@ class DBClient:
                                             session_conn=None) -> PerfAnalysisInput:
         conn = None
         try:
-            # An OAuth2 session's connection belongs to the session: use it, never close it.
+            # An OAuth2 or impersonated session's connection belongs to the session: use it, never close it.
             conn = session_conn or self._get_connection()
             # Always USE the resolved target db (see execute() for rationale).
             if target_db:
@@ -951,6 +1056,8 @@ class DBClient:
         self._reset_connection()
         if self._oauth2 is not None:
             self._oauth2.close_all()
+        if self._impersonation is not None:
+            self._impersonation.close_all()
 
 
 # Global singleton instance

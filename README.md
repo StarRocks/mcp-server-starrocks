@@ -414,15 +414,15 @@ For the high-performance **Arrow Flight SQL** connection (enabled via `STARROCKS
 
 ### Authentication Modes
 
-The server has two authentication modes, chosen with `STARROCKS_AUTH_MODE`. The default needs no change to existing setups.
+The server has three authentication modes, chosen with `STARROCKS_AUTH_MODE`. The default needs no change to existing setups.
 
-| | `password` (default) | `oauth2` |
-|---|---|---|
-| Who queries run as | One account from `STARROCKS_USER` / `STARROCKS_PASSWORD` / `STARROCKS_URL`, shared by every client | Each MCP session's own StarRocks user, with that user's roles and privileges |
-| StarRocks user | Any password user | Created with `IDENTIFIED WITH authentication_oauth2` |
-| Sign-in | None, the server holds the credentials | Each user signs in through the identity provider in a browser |
-| Connections | Shared pool | One dedicated connection per session |
-| Best for | Local development, single-user setups, service accounts | Shared servers where access must follow each person's StarRocks roles |
+| | `password` (default) | `oauth2` | `impersonate` |
+|---|---|---|---|
+| Who queries run as | One account from `STARROCKS_USER` / `STARROCKS_PASSWORD` / `STARROCKS_URL`, shared by every client | Each MCP session's own StarRocks user, with that user's roles and privileges | The StarRocks user named in each caller's MCP access token, with that user's roles and privileges |
+| StarRocks user | Any password user | Created with `IDENTIFIED WITH authentication_oauth2` | Any existing user (native or LDAP) that the service account may impersonate |
+| Sign-in | None, the server holds the credentials | Each user signs in through the identity provider in a browser | The MCP sign-in only (HTTP authentication on the MCP server) |
+| Connections | Shared pool | One dedicated connection per session | One dedicated connection per (MCP client, user) |
+| Best for | Local development, single-user setups, service accounts | Shared servers where access must follow each person's StarRocks roles | Shared servers that already authenticate MCP users, with existing StarRocks users |
 
 To switch, set `STARROCKS_AUTH_MODE` and restart the server; unset it (or set `password`) to go back.
 
@@ -453,6 +453,31 @@ Notes:
   "STARROCKS_USER": "alice"
 }
 ```
+
+### Impersonation (per-user identity from the MCP access token)
+
+Set `STARROCKS_AUTH_MODE=impersonate` to run each tool call as the person who made it, when the MCP server already authenticates its HTTP clients (FastMCP authentication with an OAuth 2.0 / OIDC provider). The server signs in as the account from `STARROCKS_USER` / `STARROCKS_PASSWORD` / `STARROCKS_URL`, reads the caller's user name from the access token of each request, and runs the call after `EXECUTE AS '<user>' WITH NO REVERT`. StarRocks then applies that user's privileges and roles, and its audit log records that user. Users sign in once, to the MCP server; nothing changes for them in StarRocks.
+
+Grant the service account `IMPERSONATE` on each user who may use MCP, and nothing more than it needs itself:
+
+```sql
+GRANT IMPERSONATE ON USER 'alice' TO USER 'mcp_service';
+```
+
+- `STARROCKS_AUTH_MODE`: `impersonate`. Not supported together with Arrow Flight SQL. Needs an HTTP transport with MCP authentication configured; the server refuses to start on stdio or without authentication.
+- `STARROCKS_IMPERSONATE_CLAIM`: (Optional) Access token claim holding the StarRocks user name. Defaults to `preferred_username`; when that claim is absent, the token subject (`sub`) is used.
+- `STARROCKS_IMPERSONATE_STRIP_DOMAIN`: (Optional) `true` turns `alice@example.com` into `alice`, for identity providers whose user name claim is an email address. Defaults to `false`.
+- `STARROCKS_IMPERSONATE_USER_PATTERN`: (Optional) Regular expression a user name must match in full before it is used. Defaults to `[A-Za-z0-9_.\-]+`. Quotes, backticks, backslashes, semicolons and control characters are always refused, since `EXECUTE AS` cannot take a bound parameter.
+- `STARROCKS_IMPERSONATE_EXTERNAL`: (Optional) `true` issues `EXECUTE AS EXTERNAL USER '<user>'`, for StarRocks distributions that accept it, where the user only has to exist in a security integration such as LDAP. Defaults to `false`: open-source StarRocks requires the user to exist (`CREATE USER`).
+- `STARROCKS_IMPERSONATE_IDLE_TIMEOUT`: (Optional) Seconds after which an unused connection is closed. Defaults to `3600`. All are closed on server shutdown.
+
+Notes:
+
+- A call without an access token, or whose token names no valid user, is refused. It is never run as the service account instead.
+- `EXECUTE AS ... WITH NO REVERT` cannot be undone, so impersonated connections never return to the shared pool. Each (MCP client, user) pair keeps its own connection, and its calls run one at a time. `STARROCKS_POOL_SIZE` does not apply.
+- `STARROCKS_DB` is not applied to impersonated calls, since the caller may not be allowed to use it. Pass `db`, set a session default with `set_session_db`, or qualify table names. Database names are validated as identifiers before use.
+- The table overview and database summary caches are shared by all sessions, so in this mode they are neither read nor written, as in `oauth2` mode.
+- The service account can act as anyone it holds `IMPERSONATE` on, so the security of this mode rests on the MCP server's token validation (issuer, audience, signature). Keep the grants to the users who are meant to use MCP.
 
 - `MCP_TRANSPORT_MODE`: (Optional) Communication mode that specifies how the MCP Server exposes its services. Available options:
   - `stdio` (default): Communicates through standard input/output, suitable for MCP Host hosting.
