@@ -405,3 +405,72 @@ def test_server_refuses_http_without_auth(server_with_impersonation):
             patch.object(server.mcp, "auth", None):
         with pytest.raises(SystemExit, match="needs MCP HTTP authentication"):
             asyncio.run(server.main())
+
+
+# --- impersonation with MCP auth from the environment (FASTMCP_SERVER_AUTH, #64) -------------
+
+@pytest.fixture
+def http_app_with_env_auth(server_with_impersonation, monkeypatch):
+    """Start main() over streamable-http with JWT auth from the environment; return (app, keys).
+
+    On FastMCP 3 and later, the provider is only assigned to mcp.auth inside main(), after the
+    impersonation startup check, so this is the path that check must accept.
+    """
+    from fastmcp.server.auth.providers.jwt import RSAKeyPair
+
+    server = server_with_impersonation
+    keys = RSAKeyPair.generate()
+    monkeypatch.setenv("FASTMCP_SERVER_AUTH", "fastmcp.server.auth.providers.jwt.JWTVerifier")
+    monkeypatch.setenv("FASTMCP_SERVER_AUTH_JWT_PUBLIC_KEY", keys.public_key)
+    monkeypatch.setenv("FASTMCP_SERVER_AUTH_JWT_ISSUER", "https://idp.example.com")
+    monkeypatch.setenv("FASTMCP_SERVER_AUTH_JWT_AUDIENCE", "starrocks-mcp")
+    monkeypatch.setattr(sys, "argv", ["mcp-server-starrocks", "--mode", "streamable-http"])
+    monkeypatch.setattr(server.mcp, "auth", None)
+    monkeypatch.setattr(server, "start_connection_health_checker", lambda: None)
+    monkeypatch.setattr(server, "stop_connection_health_checker", lambda: None)
+    monkeypatch.setattr(server, "close_db_connections", lambda: None)
+
+    app = None
+
+    async def build_app(*, transport, middleware, **kwargs):
+        nonlocal app
+        app = server.mcp.http_app(transport=transport, middleware=middleware, json_response=True)
+
+    monkeypatch.setattr(server.mcp, "run_async", build_app)
+    asyncio.run(server.main())
+    return app, keys
+
+
+def _mcp_call(client, headers, method, params, request_id):
+    response = client.post("/mcp", headers=headers, json={
+        "jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+    return response
+
+
+def test_starts_with_env_auth_and_runs_as_token_user(http_app_with_env_auth, connections):
+    from starlette.testclient import TestClient
+
+    app, keys = http_app_with_env_auth
+    bearer = keys.create_token(
+        subject="00u1abc", issuer="https://idp.example.com", audience="starrocks-mcp",
+        additional_claims={"preferred_username": "alice"})
+    headers = {"Accept": "application/json, text/event-stream"}
+
+    with TestClient(app) as client:
+        unauthenticated = _mcp_call(client, headers, "tools/list", {}, 1)
+        assert unauthenticated.status_code == 401
+
+        headers["Authorization"] = f"Bearer {bearer}"
+        init = _mcp_call(client, headers, "initialize", {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}}, 2)
+        assert init.status_code == 200
+        headers["Mcp-Session-Id"] = init.headers["Mcp-Session-Id"]
+        client.post("/mcp", headers=headers,
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        result = _mcp_call(client, headers, "tools/call", {
+            "name": "read_query", "arguments": {"query": "SELECT current_user()"}}, 3)
+
+    assert result.status_code == 200, result.text
+    assert "alice" in result.text
+    assert any(s == "EXECUTE AS 'alice' WITH NO REVERT" for c in connections for s in c.statements)
