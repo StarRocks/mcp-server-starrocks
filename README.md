@@ -247,6 +247,42 @@ uv run mcp-server-starrocks --test
 > **Note:**
 > The `sse` (Server-Sent Events) mode is deprecated and no longer maintained. Please use Streamable HTTP mode for all new integrations.
 
+### HTTP client authentication
+
+HTTP authentication is opt-in. Set `FASTMCP_SERVER_AUTH` to a FastMCP provider's full class path and set the matching provider variables in the server's environment. This controls access to the MCP endpoint. `STARROCKS_AUTH_MODE` controls how the server signs in to the database.
+
+For example, to advertise an AuthKit authorization server to MCP clients:
+
+```bash
+export FASTMCP_SERVER_AUTH=fastmcp.server.auth.providers.workos.AuthKitProvider
+export FASTMCP_SERVER_AUTH_AUTHKITPROVIDER_AUTHKIT_DOMAIN=https://auth.example.com
+export FASTMCP_SERVER_AUTH_AUTHKITPROVIDER_BASE_URL=https://mcp.example.com
+export FASTMCP_SERVER_AUTH_AUTHKITPROVIDER_REQUIRED_SCOPES=mcp.read
+uv run mcp-server-starrocks --mode streamable-http --port 8000
+```
+
+Set `BASE_URL` to the server's public base URL, before the `/mcp` path. The AuthKit provider advertises the protected resource metadata that MCP clients use to discover the authorization server.
+
+For other supported providers, prepend `fastmcp.server.auth.providers.` to the class path below. Use `FASTMCP_SERVER_AUTH_<PREFIX>_<SETTING>` for legacy FastMCP connection and scope settings, such as `CLIENT_ID`, `TENANT_ID`, `BASE_URL`, and `REQUIRED_SCOPES`. See the [FastMCP auth provider documentation](https://gofastmcp.com/servers/auth) for each provider's requirements. Scope lists accept space-separated values or a JSON array of strings.
+
+| Provider class path suffix | Prefix |
+|---|---|
+| `auth0.Auth0Provider` | `AUTH0` |
+| `aws.AWSCognitoProvider` | `AWS_COGNITO` |
+| `azure.AzureJWTVerifier` | `AZUREJWT` |
+| `azure.AzureProvider` | `AZURE` |
+| `descope.DescopeProvider` | `DESCOPEPROVIDER` |
+| `discord.DiscordProvider` | `DISCORD` |
+| `github.GitHubProvider` | `GITHUB` |
+| `google.GoogleProvider` | `GOOGLE` |
+| `introspection.IntrospectionTokenVerifier` | `INTROSPECTION` |
+| `jwt.JWTVerifier` | `JWT` |
+| `oci.OCIProvider` | `OCI` |
+| `scalekit.ScalekitProvider` | `SCALEKITPROVIDER` |
+| `supabase.SupabaseProvider` | `SUPABASE` |
+| `workos.AuthKitProvider` | `AUTHKITPROVIDER` |
+| `workos.WorkOSProvider` | `WORKOS` |
+
 **Environment Variables:**
 
 ### Connection Configuration

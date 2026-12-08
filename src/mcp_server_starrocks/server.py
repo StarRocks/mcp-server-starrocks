@@ -54,6 +54,7 @@ from .query_profile_analytics import (
     QueryProfileAnalyticsTools,
     format_slow_query_analysis,
 )
+from .http_auth import load_http_auth
 from .table_management_tools import (
     TableManagementTools,
     format_top_bad_tables_analysis,
@@ -928,13 +929,20 @@ async def main():
             reset_db_connections()
         return
 
+    http_transport = args.mode in ('http', 'streamable-http', 'sse')
+    original_auth = mcp.auth
+    auth = original_auth
+    if http_transport and auth is None:
+        auth = load_http_auth()
+
     # Start connection health checker. With OAuth2 logins there is no server-wide connection
     # to check, and each session's connection reports its own state.
     if not db_client.oauth2_enabled:
         start_connection_health_checker()
     try:
         # Add CORS middleware for HTTP transports to allow web frontend access
-        if args.mode in ['http', 'streamable-http', 'sse']:
+        if http_transport:
+            mcp.auth = auth
             cors_origins, cors_allow_credentials = _build_cors_config()
             cors_middleware = [
                 Middleware(
@@ -961,6 +969,7 @@ async def main():
         logger.exception("Failed to start MCP server")
         raise
     finally:
+        mcp.auth = original_auth
         # Stop connection health checker when server shuts down
         stop_connection_health_checker()
         close_db_connections()
