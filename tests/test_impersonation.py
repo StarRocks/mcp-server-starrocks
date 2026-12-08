@@ -29,7 +29,7 @@ from src.mcp_server_starrocks.db_client import DBClient
 ENV_KEYS = [
     "STARROCKS_AUTH_MODE", "STARROCKS_IMPERSONATE_CLAIM", "STARROCKS_IMPERSONATE_STRIP_DOMAIN",
     "STARROCKS_IMPERSONATE_USER_PATTERN", "STARROCKS_IMPERSONATE_EXTERNAL",
-    "STARROCKS_IMPERSONATE_IDLE_TIMEOUT", "STARROCKS_USER", "STARROCKS_PASSWORD", "STARROCKS_URL",
+    "STARROCKS_IMPERSONATE_IDLE_TIMEOUT", "STARROCKS_IMPERSONATE_ALLOWED_DOMAINS", "STARROCKS_USER", "STARROCKS_PASSWORD", "STARROCKS_URL",
     "STARROCKS_DB", "STARROCKS_FE_ARROW_FLIGHT_SQL_PORT", "STARROCKS_DUMMY_TEST",
 ]
 
@@ -147,6 +147,29 @@ class TestCallerMapping:
         with pytest.raises(ImpersonationError):
             CallerMapping().user_from_claims({"preferred_username": "alice@example.com"}, None)
 
+    def test_configured_claim_does_not_fall_back_to_subject(self):
+        mapping = CallerMapping(claim="email", subject_fallback=False)
+        with pytest.raises(ImpersonationError, match="no 'email' claim"):
+            mapping.user_from_claims({"sub": "alice"}, "alice")
+
+    def test_allowed_domains_accepts_listed_domain(self):
+        mapping = CallerMapping(strip_domain=True, allowed_domains=frozenset({"example.com"}))
+        assert mapping.user_from_claims({"preferred_username": "alice@Example.COM"}, None) == "alice"
+
+    @pytest.mark.parametrize("value", [
+        "alice@evil.example", "alice@sub.example.com", "alice", "@example.com",
+        "alice@evil.example@example.com",
+    ])
+    def test_allowed_domains_refuses_others(self, value):
+        mapping = CallerMapping(strip_domain=True, allowed_domains=frozenset({"example.com"}))
+        with pytest.raises(ImpersonationError, match="ALLOWED_DOMAINS"):
+            mapping.user_from_claims({"preferred_username": value}, None)
+
+    def test_allowed_domains_applies_to_subject_fallback(self):
+        mapping = CallerMapping(allowed_domains=frozenset({"example.com"}))
+        with pytest.raises(ImpersonationError, match="ALLOWED_DOMAINS"):
+            mapping.user_from_claims({}, "00u1abc")
+
     def test_missing_claim(self):
         with pytest.raises(ImpersonationError, match="no 'preferred_username' claim"):
             CallerMapping().user_from_claims({}, None)
@@ -191,6 +214,23 @@ def test_flags():
     with impersonate_env(STARROCKS_AUTH_MODE="password"):
         client = DBClient()
     assert not client.impersonation_enabled and not client.per_user_enabled
+
+
+def test_claim_from_env_disables_subject_fallback():
+    with impersonate_env(STARROCKS_IMPERSONATE_CLAIM="email"):
+        mapping = DBClient()._caller_mapping
+    assert mapping.claim == "email" and not mapping.subject_fallback
+    with impersonate_env():
+        mapping = DBClient()._caller_mapping
+    assert mapping.claim == "preferred_username" and mapping.subject_fallback
+
+
+def test_allowed_domains_from_env():
+    with impersonate_env(STARROCKS_IMPERSONATE_ALLOWED_DOMAINS=" Example.com, @corp.example ,"):
+        mapping = DBClient()._caller_mapping
+    assert mapping.allowed_domains == frozenset({"example.com", "corp.example"})
+    with impersonate_env():
+        assert DBClient()._caller_mapping.allowed_domains == frozenset()
 
 
 # --- executing as the caller -----------------------------------------------------------------

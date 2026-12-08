@@ -465,8 +465,9 @@ GRANT IMPERSONATE ON USER 'alice' TO USER 'mcp_service';
 ```
 
 - `STARROCKS_AUTH_MODE`: `impersonate`. Not supported together with Arrow Flight SQL. Needs an HTTP transport with MCP authentication configured; the server refuses to start on stdio or without authentication.
-- `STARROCKS_IMPERSONATE_CLAIM`: (Optional) Access token claim holding the StarRocks user name. Defaults to `preferred_username`; when that claim is absent, the token subject (`sub`) is used.
-- `STARROCKS_IMPERSONATE_STRIP_DOMAIN`: (Optional) `true` turns `alice@example.com` into `alice`, for identity providers whose user name claim is an email address. Defaults to `false`.
+- `STARROCKS_IMPERSONATE_CLAIM`: (Optional) Access token claim holding the StarRocks user name. Defaults to `preferred_username`; when that claim is absent, the token subject (`sub`) is used. When you set this variable, a token without the named claim is refused instead.
+- `STARROCKS_IMPERSONATE_ALLOWED_DOMAINS`: (Optional) Comma-separated email domains, for example `example.com,corp.example`. When set, the claim must be an address in one of them (exact match, case ignored, subdomains not included), checked before `STARROCKS_IMPERSONATE_STRIP_DOMAIN` removes the domain; anything else, including a bare `sub`, is refused. Recommended whenever `STARROCKS_IMPERSONATE_STRIP_DOMAIN=true`.
+- `STARROCKS_IMPERSONATE_STRIP_DOMAIN`: (Optional) `true` turns `alice@example.com` into `alice`, for identity providers whose user name claim is an email address. Defaults to `false`. On its own it maps `alice@` of *any* domain to `alice`, so pair it with `STARROCKS_IMPERSONATE_ALLOWED_DOMAINS`.
 - `STARROCKS_IMPERSONATE_USER_PATTERN`: (Optional) Regular expression a user name must match in full before it is used. Defaults to `[A-Za-z0-9_.\-]+`. Quotes, backticks, backslashes, semicolons and control characters are always refused, since `EXECUTE AS` cannot take a bound parameter.
 - `STARROCKS_IMPERSONATE_EXTERNAL`: (Optional) `true` issues `EXECUTE AS EXTERNAL USER '<user>'`, for StarRocks distributions that accept it, where the user only has to exist in a security integration such as LDAP. Defaults to `false`: open-source StarRocks requires the user to exist (`CREATE USER`).
 - `STARROCKS_IMPERSONATE_IDLE_TIMEOUT`: (Optional) Seconds after which an unused connection is closed. Defaults to `3600`. All are closed on server shutdown.
@@ -478,6 +479,8 @@ Notes:
 - `STARROCKS_DB` is not applied to impersonated calls, since the caller may not be allowed to use it. Pass `db`, set a session default with `set_session_db`, or qualify table names. Database names are validated as identifiers before use.
 - The table overview and database summary caches are shared by all sessions, so in this mode they are neither read nor written, as in `oauth2` mode.
 - The service account can act as anyone it holds `IMPERSONATE` on, so the security of this mode rests on the MCP server's token validation (issuer, audience, signature). Keep the grants to the users who are meant to use MCP.
+
+> **Warning: whoever can sign in to the MCP server can run as the StarRocks user their token names.** The `IMPERSONATE` grants are the only other guard. Configure the MCP auth provider to admit only your own organization's users: a single-tenant app registration, a required scope or group, or a provider that does not accept arbitrary accounts. Social logins such as Google or GitHub accept any account by default. Use a claim the identity provider controls and keeps unique: in some providers `preferred_username` can be changed by the user (Keycloak with "edit username" enabled), and in Microsoft Entra ID it is not guaranteed unique or stable, so prefer `upn` there. With an email-shaped claim, set `STARROCKS_IMPERSONATE_ALLOWED_DOMAINS`.
 
 - `MCP_TRANSPORT_MODE`: (Optional) Communication mode that specifies how the MCP Server exposes its services. Available options:
   - `stdio` (default): Communicates through standard input/output, suitable for MCP Host hosting.

@@ -406,8 +406,15 @@ class DBClient:
             if self.enable_arrow_flight_sql:
                 raise ValueError("STARROCKS_AUTH_MODE=impersonate is not supported with Arrow Flight SQL "
                                  "(STARROCKS_FE_ARROW_FLIGHT_SQL_PORT); use the MySQL protocol.")
+            configured_claim = os.getenv('STARROCKS_IMPERSONATE_CLAIM', '').strip()
+            allowed_domains = frozenset(
+                d.strip().lower().lstrip('@')
+                for d in os.getenv('STARROCKS_IMPERSONATE_ALLOWED_DOMAINS', '').split(',')
+                if d.strip())
             self._caller_mapping = CallerMapping(
-                claim=os.getenv('STARROCKS_IMPERSONATE_CLAIM', 'preferred_username').strip(),
+                claim=configured_claim or CallerMapping.claim,
+                subject_fallback=not configured_claim,
+                allowed_domains=allowed_domains,
                 strip_domain=os.getenv('STARROCKS_IMPERSONATE_STRIP_DOMAIN', 'false').strip().lower()
                 in ('true', '1', 'yes'),
                 user_pattern=os.getenv('STARROCKS_IMPERSONATE_USER_PATTERN') or CallerMapping.user_pattern,

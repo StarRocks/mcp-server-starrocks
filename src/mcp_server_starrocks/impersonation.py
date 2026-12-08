@@ -51,16 +51,28 @@ class CallerMapping:
     """How an access token is turned into the StarRocks user to impersonate."""
 
     claim: str = "preferred_username"
+    # Use the token subject when the claim is missing. Only for the default claim: when an
+    # operator names a claim, a token without it is refused rather than run as its subject.
+    subject_fallback: bool = True
     strip_domain: bool = False
     user_pattern: str = DEFAULT_USER_PATTERN
+    # When set, the claim must be an address in one of these domains (exact, case-insensitive
+    # match), checked before strip_domain removes the domain.
+    allowed_domains: frozenset = frozenset()
 
     def user_from_claims(self, claims: dict, subject: Optional[str]) -> str:
         value = claims.get(self.claim)
-        if not value and self.claim != "sub":
+        if not value and self.subject_fallback and self.claim != "sub":
             value = subject or claims.get("sub")
         if not value or not isinstance(value, str):
             raise ImpersonationError(
                 f"The access token has no '{self.claim}' claim to identify the StarRocks user.")
+        if self.allowed_domains:
+            local, _, domain = value.partition("@")
+            if value.count("@") != 1 or not local or domain.lower() not in self.allowed_domains:
+                raise ImpersonationError(
+                    f"Refusing to impersonate {value!r}: its domain is not in "
+                    "STARROCKS_IMPERSONATE_ALLOWED_DOMAINS.")
         if self.strip_domain:
             value = value.split("@", 1)[0]
         return self.validate(value)
