@@ -474,3 +474,48 @@ def test_starts_with_env_auth_and_runs_as_token_user(http_app_with_env_auth, con
     assert result.status_code == 200, result.text
     assert "alice" in result.text
     assert any(s == "EXECUTE AS 'alice' WITH NO REVERT" for c in connections for s in c.statements)
+
+
+def test_one_liveness_check_per_call(connections):
+    """A new connection is used without a PING; an existing one gets exactly one per call."""
+    with impersonate_env():
+        client = DBClient()
+    pings = []
+    original = FakeConnection.is_connected
+
+    def counting(self):
+        pings.append(self)
+        return original(self)
+
+    with patch.object(FakeConnection, "is_connected", counting), \
+            caller(token(preferred_username="alice")):
+        assert client.execute("SELECT 1").success
+        assert pings == []
+        assert client.execute("SELECT 2").success
+        assert len(pings) == 1
+
+
+def test_evicted_session_is_not_used(connections):
+    with impersonate_env():
+        client = DBClient()
+    with caller(token(preferred_username="alice")):
+        client.execute("SELECT 1")
+        client._impersonation.close_all()
+        assert client.execute("SELECT 2").success
+    assert len(connections) == 2 and connections[1].statements[-1] == "SELECT 2"
+
+
+def test_startup_logs_caller_mapping():
+    from loguru import logger
+    messages = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="INFO")
+    try:
+        with impersonate_env(STARROCKS_IMPERSONATE_CLAIM="email",
+                             STARROCKS_IMPERSONATE_ALLOWED_DOMAINS="example.com",
+                             STARROCKS_IMPERSONATE_STRIP_DOMAIN="true"):
+            DBClient()
+    finally:
+        logger.remove(sink)
+    line = next(m for m in messages if "STARROCKS_AUTH_MODE=impersonate" in m)
+    assert "'email'" in line and "no fallback to sub" in line
+    assert "strip_domain=True" in line and "['example.com']" in line and "external=False" in line

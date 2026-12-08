@@ -421,6 +421,14 @@ class DBClient:
             )
             # No 'database': STARROCKS_DB belongs to the service account (see _impersonated_target_db).
             excluded = {'database', 'pool_size', 'pool_name', 'pool_reset_session'}
+            logger.info(
+                "STARROCKS_AUTH_MODE=impersonate: user name from token claim "
+                f"'{self._caller_mapping.claim}' "
+                f"({'falls back to sub' if self._caller_mapping.subject_fallback else 'no fallback to sub'}), "
+                f"strip_domain={self._caller_mapping.strip_domain}, "
+                f"allowed_domains={sorted(self._caller_mapping.allowed_domains) or 'any'}, "
+                f"user_pattern={self._caller_mapping.user_pattern!r}, "
+                f"external={os.getenv('STARROCKS_IMPERSONATE_EXTERNAL', 'false').strip().lower() in ('true', '1', 'yes')}")
             self._impersonation = ImpersonationManager(
                 connect_params=lambda: {k: v for k, v in self._get_connection_params().items()
                                         if k not in excluded},
@@ -921,22 +929,27 @@ class DBClient:
     def _impersonated_connection(self):
         """Yield (connection, user) running as the caller, or raise ImpersonationError."""
         user = current_caller(self._caller_mapping)
-        try:
-            session = self._impersonation.acquire(user)
-        except MySQLError as e:
-            raise ImpersonationError(f"Could not run as StarRocks user '{user}': {e}")
-        with session.lock:
-            # Idle eviction may have closed this connection while waiting for the lock.
-            if not session.conn.is_connected():
-                self._impersonation.discard_session(session)
-                raise ImpersonationError(
-                    f"The StarRocks connection of user '{user}' was closed; retry the call.")
+        # One liveness check (a PING) per call, and none on a connection just opened. A dead
+        # connection is dropped and replaced by a new one, which runs EXECUTE AS again; it is
+        # never reconnected in place, since that would lose the impersonation.
+        for _ in range(2):
             try:
-                yield session.conn, user
-            finally:
-                session.last_used = time.time()
-                if not session.conn.is_connected():
+                session = self._impersonation.acquire(user)
+            except MySQLError as e:
+                raise ImpersonationError(f"Could not run as StarRocks user '{user}': {e}")
+            with session.lock:
+                # Idle eviction may have closed this connection while waiting for the lock.
+                if session.closed or not (session.fresh or session.conn.is_connected()):
                     self._impersonation.discard_session(session)
+                    continue
+                session.fresh = False
+                try:
+                    yield session.conn, user
+                finally:
+                    session.last_used = time.time()
+                return
+        raise ImpersonationError(
+            f"The StarRocks connection of user '{user}' was closed; retry the call.")
 
     def _execute_impersonated(self, statement: str, target_db: Optional[str],
                               return_format: str) -> ResultSet:

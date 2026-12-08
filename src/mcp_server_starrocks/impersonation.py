@@ -113,9 +113,14 @@ class ImpersonatedSession:
     conn: object
     lock: threading.Lock = field(default_factory=threading.Lock)
     last_used: float = field(default_factory=time.time)
+    # Just opened: EXECUTE AS has run on it, so the first call needs no liveness check.
+    fresh: bool = True
+    # Closed by this manager (idle eviction, shutdown, replacement); never used again.
+    closed: bool = False
 
     def close(self) -> None:
         with self.lock:
+            self.closed = True
             _close_quietly(self.conn)
 
 
@@ -149,7 +154,11 @@ class ImpersonationManager:
         return conn
 
     def acquire(self, user: str) -> ImpersonatedSession:
-        """Return the session of ``user`` for the current MCP client, opening it if needed."""
+        """Return the session of ``user`` for the current MCP client, opening it if needed.
+
+        Does not check that an existing connection is alive: the caller does that once, under
+        the session lock, right before using it (see DBClient._impersonated_connection).
+        """
         try:
             client = current_mcp_session_key() or ""
         except NoStableMCPSession:
@@ -158,7 +167,7 @@ class ImpersonationManager:
         self.evict_idle()
         with self._lock:
             session = self._sessions.get(key)
-        if session is not None and session.conn.is_connected():
+        if session is not None and not session.closed:
             session.last_used = time.time()
             return session
         if session is not None:
@@ -195,6 +204,7 @@ class ImpersonationManager:
                         continue
                     del self._sessions[key]
                 logger.info(f"Closing idle impersonated connection of user '{session.user}'")
+                session.closed = True
                 _close_quietly(session.conn)
             finally:
                 session.lock.release()
