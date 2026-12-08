@@ -186,3 +186,11 @@ def test_resources_and_overview_paths_run_as_caller(client):
     tables = {row[0] for row in result.rows}
     assert "orders" in tables
     assert "salaries" not in tables
+
+
+def test_database_of_previous_call_does_not_carry_over(client):
+    """An unqualified name must not resolve against the database an earlier call selected."""
+    with as_caller("mcp_it_alice"):
+        assert client.execute("SELECT COUNT(*) FROM orders", db=DB).success
+        result = client.execute("SELECT COUNT(*) FROM orders")
+    assert not result.success

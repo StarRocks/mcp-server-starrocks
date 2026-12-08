@@ -476,7 +476,7 @@ Notes:
 
 - A call without an access token, or whose token names no valid user, is refused. It is never run as the service account instead.
 - `EXECUTE AS ... WITH NO REVERT` cannot be undone, so impersonated connections never return to the shared pool. Each (MCP client, user) pair keeps its own connection, and its calls run one at a time. `STARROCKS_POOL_SIZE` does not apply.
-- `STARROCKS_DB` is not applied to impersonated calls, since the caller may not be allowed to use it. Pass `db`, set a session default with `set_session_db`, or qualify table names. Database names are validated as identifiers before use.
+- `STARROCKS_DB` is not applied to impersonated calls, since the caller may not be allowed to use it. Pass `db`, set a session default with `set_session_db`, or qualify table names. Database names are validated as identifiers before use. A call without a database runs with none selected, never in one an earlier call chose: since no statement deselects a database, the connection is replaced in that case.
 - The table overview and database summary caches are shared by all sessions, so in this mode they are neither read nor written, as in `oauth2` mode.
 - The service account can act as anyone it holds `IMPERSONATE` on, so the security of this mode rests on the MCP server's token validation (issuer, audience, signature). Keep the grants to the users who are meant to use MCP.
 

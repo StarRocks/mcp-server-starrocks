@@ -40,6 +40,8 @@ from .impersonation import (
     ImpersonationError,
     ImpersonationManager,
     current_caller,
+    describe_mysql_error,
+    may_change_database,
 )
 from loguru import logger
 
@@ -926,27 +928,44 @@ class DBClient:
         return None
 
     @contextmanager
-    def _impersonated_connection(self):
-        """Yield (connection, user) running as the caller, or raise ImpersonationError."""
+    def _impersonated_connection(self, target_db: Optional[str] = None, statement: str = ""):
+        """Yield (connection, user) running as the caller, in ``target_db``, or raise ImpersonationError.
+
+        With no ``target_db`` the call runs with no database selected, never in one an earlier
+        call selected: no statement deselects a database, so such a connection is replaced.
+        """
         user = current_caller(self._caller_mapping)
         # One liveness check (a PING) per call, and none on a connection just opened. A dead
         # connection is dropped and replaced by a new one, which runs EXECUTE AS again; it is
         # never reconnected in place, since that would lose the impersonation.
-        for _ in range(2):
+        for _ in range(3):
             try:
                 session = self._impersonation.acquire(user)
             except MySQLError as e:
-                raise ImpersonationError(f"Could not run as StarRocks user '{user}': {e}")
+                raise ImpersonationError(
+                    f"Could not connect to StarRocks to run as user '{user}' ({describe_mysql_error(e)}).")
             with session.lock:
                 # Idle eviction may have closed this connection while waiting for the lock.
                 if session.closed or not (session.fresh or session.conn.is_connected()):
                     self._impersonation.discard_session(session)
                     continue
+                if not target_db and (session.database is not None or not session.database_known):
+                    self._impersonation.discard_session(session)
+                    session.close_locked()
+                    continue
                 session.fresh = False
+                if target_db and not (session.database_known and session.database == target_db):
+                    use_result = self._execute(session.conn, f"USE `{target_db}`")
+                    if not use_result.success:
+                        raise ImpersonationError(
+                            f"Error switching to database '{target_db}': {use_result.error_message}")
+                    session.database, session.database_known = target_db, True
                 try:
                     yield session.conn, user
                 finally:
                     session.last_used = time.time()
+                    if may_change_database(statement):
+                        session.database_known = False
                 return
         raise ImpersonationError(
             f"The StarRocks connection of user '{user}' was closed; retry the call.")
@@ -956,17 +975,9 @@ class DBClient:
         try:
             if target_db:
                 validate_sql_identifier(target_db, "database")
-            with self._impersonated_connection() as (conn, user):
+            with self._impersonated_connection(target_db, statement) as (conn, user):
                 logger.info(f"Running as StarRocks user '{user}': {statement[:100]}"
                             f"{'...' if len(statement) > 100 else ''}")
-                if target_db:
-                    use_result = self._execute(conn, f"USE `{target_db}`")
-                    if not use_result.success:
-                        return ResultSet(
-                            success=False,
-                            error_message=f"Error switching to database '{target_db}': {use_result.error_message}",
-                            execution_time=0
-                        )
                 return self._execute(conn, statement, None, return_format)
         except (ImpersonationError, ValueError) as e:
             return ResultSet(success=False, error_message=str(e))
@@ -978,9 +989,10 @@ class DBClient:
             try:
                 if target_db:
                     validate_sql_identifier(target_db, "database")
-                with self._impersonated_connection() as (conn, user):
+                with self._impersonated_connection(target_db, query) as (conn, user):
                     logger.info(f"Collecting query profile as StarRocks user '{user}'")
-                    return self._collect_perf_analysis_input_locked(query, target_db, conn)
+                    # target_db is already selected on conn.
+                    return self._collect_perf_analysis_input_locked(query, None, conn)
             except (ImpersonationError, ValueError) as e:
                 return {"error_message": str(e)}
         target_db = self._resolve_target_db(session_id, db)

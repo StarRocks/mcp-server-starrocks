@@ -63,6 +63,10 @@ class FakeCursor:
         self.conn.statements.append(statement)
         upper = statement.upper()
         if upper.startswith("EXECUTE AS"):
+            if self.conn.refuse_execute_as:
+                from mysql.connector import errors
+                raise errors.DatabaseError(msg="Access denied; you need the IMPERSONATE privilege",
+                                           errno=1227)
             self.conn.current_user = statement.split("'")[1]
         elif upper.startswith("USE") and self.conn.fail_use:
             from mysql.connector import errors
@@ -83,6 +87,8 @@ class FakeCursor:
 
 
 class FakeConnection:
+    refuse_execute_as = False
+
     def __init__(self, **params):
         self.params = params
         self.current_user = params.get("user")
@@ -519,3 +525,62 @@ def test_startup_logs_caller_mapping():
     line = next(m for m in messages if "STARROCKS_AUTH_MODE=impersonate" in m)
     assert "'email'" in line and "no fallback to sub" in line
     assert "strip_domain=True" in line and "['example.com']" in line and "external=False" in line
+
+
+# --- database state between calls ------------------------------------------------------------
+
+def test_database_of_previous_call_does_not_carry_over(connections):
+    with impersonate_env():
+        client = DBClient()
+    with caller(token(preferred_username="alice")):
+        client.execute("SELECT 1", db="sales")
+        client.execute("SELECT 2")
+    assert len(connections) == 2 and not connections[0].connected
+    assert connections[1].statements == ["EXECUTE AS 'alice' WITH NO REVERT", "SELECT 2"]
+
+
+def test_same_database_is_not_selected_again(connections):
+    with impersonate_env():
+        client = DBClient()
+    with caller(token(preferred_username="alice")):
+        client.execute("SELECT 1", db="sales")
+        client.execute("SELECT 2", db="sales")
+    assert connections[0].statements[1:] == ["USE `sales`", "SELECT 1", "SELECT 2"]
+
+
+def test_statement_with_use_makes_database_unknown(connections):
+    with impersonate_env():
+        client = DBClient()
+    with caller(token(preferred_username="alice")):
+        client.execute("USE hr", db="sales")
+        client.execute("SELECT 1", db="sales")
+        client.execute("USE hr")
+        client.execute("SELECT 2")
+    assert connections[0].statements[1:] == ["USE `sales`", "USE hr", "USE `sales`", "SELECT 1"]
+    assert connections[1].statements[1:] == ["USE hr"]
+    assert connections[2].statements[1:] == ["SELECT 2"]
+
+
+# --- errors ----------------------------------------------------------------------------------
+
+def test_refused_execute_as_is_reported_with_code(connections):
+    with impersonate_env():
+        client = DBClient()
+    with patch.object(FakeConnection, "refuse_execute_as", True), \
+            caller(token(preferred_username="alice")):
+        result = client.execute("SELECT 1")
+    assert not result.success
+    assert "refused EXECUTE AS for user 'alice' (error 1227:" in result.error_message
+    assert not connections[0].connected
+
+
+def test_connection_failure_is_reported_with_code():
+    from mysql.connector import errors
+    with impersonate_env():
+        client = DBClient()
+    failure = errors.InterfaceError(msg="Can't connect to MySQL server", errno=2003)
+    with patch.object(impersonation.mysql.connector, "connect", side_effect=failure), \
+            caller(token(preferred_username="alice")):
+        result = client.execute("SELECT 1")
+    assert not result.success
+    assert "Could not connect to StarRocks to run as user 'alice' (error 2003:" in result.error_message

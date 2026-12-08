@@ -117,11 +117,19 @@ class ImpersonatedSession:
     fresh: bool = True
     # Closed by this manager (idle eviction, shutdown, replacement); never used again.
     closed: bool = False
+    # Database selected on the connection by our own USE. Opened without one (None). When a
+    # statement may have run its own USE, it is unknown (database_known False).
+    database: Optional[str] = None
+    database_known: bool = True
 
     def close(self) -> None:
         with self.lock:
-            self.closed = True
-            _close_quietly(self.conn)
+            self.close_locked()
+
+    def close_locked(self) -> None:
+        """Close the connection; the caller holds ``lock``."""
+        self.closed = True
+        _close_quietly(self.conn)
 
 
 class ImpersonationManager:
@@ -142,6 +150,12 @@ class ImpersonationManager:
         cursor = conn.cursor()
         try:
             cursor.execute(execute_as_statement(user, self._external))
+        except mysql.connector.Error as e:
+            _close_quietly(conn)
+            # Connected, but StarRocks would not switch users: tell it apart from a failure to connect.
+            raise ImpersonationError(
+                f"StarRocks refused EXECUTE AS for user '{user}' ({describe_mysql_error(e)}). "
+                "Check that the service account holds IMPERSONATE on this user and that it exists.")
         except Exception:
             _close_quietly(conn)
             raise
@@ -215,6 +229,21 @@ class ImpersonationManager:
             self._sessions.clear()
         for session in sessions:
             session.close()
+
+
+def describe_mysql_error(e: Exception) -> str:
+    """``error <code>: <message>`` for a mysql-connector error, so codes are always shown."""
+    errno = getattr(e, "errno", None)
+    msg = getattr(e, "msg", None) or str(e)
+    return f"error {errno}: {msg}" if errno else msg
+
+
+_USE_WORD = re.compile(r"\buse\b", re.IGNORECASE)
+
+
+def may_change_database(statement: str) -> bool:
+    """Whether ``statement`` might run its own USE. Errs on the side of yes."""
+    return bool(_USE_WORD.search(statement or ""))
 
 
 def _close_quietly(conn) -> None:
