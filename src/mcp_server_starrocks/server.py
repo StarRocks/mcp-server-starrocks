@@ -326,8 +326,8 @@ def _get_table_details(db_name, table_name, limit=None):
 
     overview_string = "\n".join(output_lines)
     # Update cache even if there were partial errors, so we cache the error message too.
-    # Not with per-user OAuth2 logins: the cache is shared by every session.
-    if not db_client.oauth2_enabled:
+    # Not when calls run as different users (oauth2, impersonate): the cache is shared by every session.
+    if not db_client.per_user_enabled:
         cache_key = (db_name, table_name)
         global_table_overview_cache[cache_key] = overview_string
     return overview_string
@@ -728,7 +728,7 @@ def table_overview(
 
         # Check cache. It is shared by every session, so with per-user OAuth2 logins it could
         # hand one user's sample rows to another: always fetch with the caller's own login.
-        if not refresh and not db_client.oauth2_enabled and cache_key in global_table_overview_cache:
+        if not refresh and not db_client.per_user_enabled and cache_key in global_table_overview_cache:
             logger.debug(f"Using cached overview for {db_name}.{table_name}")
             return global_table_overview_cache[cache_key]
 
@@ -823,9 +823,9 @@ def db_summary(
             return "Error: Database name not provided and no default database is set."
         
         # Use the database summary manager. Its cache is shared by every session, so with
-        # per-user OAuth2 logins each call gets a private one that only holds what the caller
-        # can see, and is dropped afterwards.
-        if db_client.oauth2_enabled:
+        # per-user modes (oauth2, impersonate) each call gets a private one that only holds what
+        # the caller can see, and is dropped afterwards.
+        if db_client.per_user_enabled:
             summary = DatabaseSummaryManager(db_client).get_database_summary(db_name, limit=limit, refresh=True)
         else:
             summary = db_summary_manager.get_database_summary(db_name, limit=limit, refresh=refresh)
@@ -855,6 +855,11 @@ def set_session_db(
         if effective:
             return f"Cleared per-session default. Falling back to global default `{effective}`."
         return "Cleared per-session default. No global default is set."
+    if db_client.impersonation_enabled:
+        try:
+            validate_sql_identifier(db, "database")
+        except ValueError as e:
+            return f"Failed to switch session to `{db}`: {e}"
     # Validate by issuing USE on a real connection.
     probe = db_client.execute(f"USE `{db}`")
     if not probe.success:
@@ -935,9 +940,20 @@ async def main():
     if http_transport and auth is None:
         auth = load_http_auth()
 
-    # Start connection health checker. With OAuth2 logins there is no server-wide connection
+    if db_client.impersonation_enabled:
+        # Without authenticated requests there is no caller to run as, and every call would fail.
+        # Checks the loaded provider: on FastMCP 3 and later, auth from FASTMCP_SERVER_AUTH is
+        # only assigned to mcp.auth below.
+        if not http_transport:
+            raise SystemExit("STARROCKS_AUTH_MODE=impersonate needs an HTTP transport with MCP "
+                             "authentication; it cannot be used with stdio.")
+        if auth is None:
+            raise SystemExit("STARROCKS_AUTH_MODE=impersonate needs MCP HTTP authentication "
+                             "configured on the server, so each request carries the caller's token.")
+
+    # Start connection health checker. In per-user modes there is no server-wide connection
     # to check, and each session's connection reports its own state.
-    if not db_client.oauth2_enabled:
+    if not db_client.per_user_enabled:
         start_connection_health_checker()
     try:
         # Add CORS middleware for HTTP transports to allow web frontend access
