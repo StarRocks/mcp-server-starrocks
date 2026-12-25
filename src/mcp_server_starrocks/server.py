@@ -23,6 +23,7 @@ import traceback
 import threading
 import time
 import tempfile
+from pathlib import Path
 from fastmcp import FastMCP, Context
 from fastmcp.utilities.types import Image
 try:
@@ -45,6 +46,7 @@ from .db_client import (
     close_db_connections,
     ResultSet,
     PerfAnalysisInput,
+    _env_flag,
     validate_sql_identifier,
     validate_proc_path,
     validate_query_uuid,
@@ -82,6 +84,8 @@ global_table_overview_cache = {}
 # Directory where read_query writes result files when output_file is a relative path.
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/.mcp-server-starrocks/output")
 output_dir = os.path.expanduser(os.getenv('STARROCKS_MCP_OUTPUT_DIR', DEFAULT_OUTPUT_DIR))
+# When true, absolute and ~ paths must be inside output_dir as well.
+output_dir_only = _env_flag('STARROCKS_MCP_OUTPUT_DIR_ONLY')
 
 # Transport mode, captured at server startup so tools can warn when files
 # are written on a remote server filesystem rather than the user's machine.
@@ -94,16 +98,22 @@ _SUPPORTED_OUTPUT_FORMATS = ('csv', 'tsv', 'json', 'jsonl')
 def _resolve_output_path(output_file: str) -> str:
     """Resolve output_file to an absolute path.
 
-    Absolute paths (after ~ expansion) are used as-is. Relative paths are
-    resolved against output_dir. The parent directory is created if missing.
+    Absolute paths (after ~ expansion) are used as-is, unless output_dir_only is
+    set. Relative paths are resolved against output_dir and must stay inside it.
+    Raises ValueError for a path that is not allowed. Creates nothing on disk.
     """
     path = os.path.expanduser(output_file)
+    must_be_inside = output_dir_only
     if not os.path.isabs(path):
         path = os.path.join(output_dir, path)
+        must_be_inside = True
     path = os.path.abspath(path)
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    if must_be_inside:
+        # Compare real paths: a symlink must not lead outside, and output_dir may itself be one.
+        root = os.path.realpath(os.path.abspath(output_dir))
+        if Path(root) not in Path(os.path.realpath(path)).parents:
+            raise ValueError(
+                f"output_file '{output_file}' is not a file path inside the output directory {output_dir}")
     return path
 
 
@@ -339,12 +349,23 @@ def _get_table_details(db_name, table_name, limit=None):
 def read_query(query: Annotated[str, Field(description="SQL query to execute")],
                db: Annotated[str|None, Field(description="database")] = None,
                output_file: Annotated[str|None, Field(
-                   description="If set, write the full result to this file and return only a summary + small preview inline. Relative paths resolve against STARROCKS_MCP_OUTPUT_DIR (default: ~/.mcp-server-starrocks/output/). Absolute paths (and ~) are used as-is. Format is inferred from the file extension (.csv, .tsv, .json, .jsonl, .ndjson) unless output_format is given. NOTE: the file is written on the server's filesystem, which may not be the client machine in remote/http deployments."
+                   description="If set, write the full result to this file and return only a summary + small preview inline. Relative paths resolve against STARROCKS_MCP_OUTPUT_DIR (default: ~/.mcp-server-starrocks/output/) and must stay inside it. Absolute paths (and ~) are used as-is, unless the server sets STARROCKS_MCP_OUTPUT_DIR_ONLY. Format is inferred from the file extension (.csv, .tsv, .json, .jsonl, .ndjson) unless output_format is given. NOTE: the file is written on the server's filesystem, which may not be the client machine in remote/http deployments."
                )] = None,
                output_format: Annotated[str|None, Field(
                    description="Override file format: csv|tsv|json|jsonl. If omitted, inferred from output_file extension; defaults to csv."
                )] = None,
                ctx: Context = None) -> ToolResult:
+    if output_file:
+        # Before the query, so that a rejected path does not cost a query run.
+        try:
+            _resolve_output_path(output_file)
+        except ValueError as e:
+            logger.warning(f"Rejected output_file: {e}")
+            return ToolResult(
+                content=[TextContent(type='text', text=f'Error: {e}. The query was not run.')],
+                structured_content={'success': False, 'error_message': str(e)},
+            )
+
     logger.info(f"Executing read query: {query[:100]}{'...' if len(query) > 100 else ''}")
     result = db_client.execute(query, db=db, session_id=_safe_session_id(ctx))
     if not result.success:
@@ -357,7 +378,9 @@ def read_query(query: Annotated[str, Field(description="SQL query to execute")],
 
     if output_file:
         try:
+            # Check again: a symlink may have appeared while the query ran.
             resolved = _resolve_output_path(output_file)
+            os.makedirs(os.path.dirname(resolved), exist_ok=True)
             fmt = _infer_output_format(resolved, output_format)
             _write_result_to_file(result, resolved, fmt)
         except Exception as e:
