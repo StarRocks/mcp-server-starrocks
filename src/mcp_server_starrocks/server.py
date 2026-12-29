@@ -12,30 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import argparse
-import ast
 import asyncio
 import csv
 import json
 import math
+import re
 import sys
 import os
 import traceback
 import threading
-import time
-import tempfile
 from fastmcp import FastMCP, Context
-from fastmcp.utilities.types import Image
 try:
     # fastmcp >= 3 re-exports ToolResult from the package (tool.py was renamed to base.py)
     from fastmcp.tools import ToolResult
 except ImportError:  # fastmcp 2.x
     from fastmcp.tools.tool import ToolResult
-from mcp.types import TextContent, ImageContent
-from fastmcp.exceptions import ToolError
+from mcp.types import TextContent
 from typing import Annotated, Optional
 from pydantic import Field
-import plotly.express as px
-import plotly.graph_objs
 from loguru import logger
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware import Middleware
@@ -79,31 +73,36 @@ overview_length_limit = int(os.getenv('STARROCKS_OVERVIEW_LIMIT', str(20000)))
 # Global cache for table overviews: {(db_name, table_name): overview_string}
 global_table_overview_cache = {}
 
-# Directory where read_query writes result files when output_file is a relative path.
-DEFAULT_OUTPUT_DIR = os.path.expanduser("~/.mcp-server-starrocks/output")
-output_dir = os.path.expanduser(os.getenv('STARROCKS_MCP_OUTPUT_DIR', DEFAULT_OUTPUT_DIR))
+# The only directory read_query writes result files to.
+DEFAULT_OUTPUT_DIR = "~/.mcp-server-starrocks/output"
+output_dir = os.path.abspath(os.path.expanduser(os.getenv('STARROCKS_MCP_OUTPUT_DIR') or DEFAULT_OUTPUT_DIR))
 
-# Transport mode, captured at server startup so tools can warn when files
-# are written on a remote server filesystem rather than the user's machine.
-_transport_mode = os.getenv('MCP_TRANSPORT_MODE', 'stdio')
+# Set by main(). output_file needs 'stdio', so a server started any other way
+# (e.g. by importing `mcp` and serving it over HTTP) refuses it.
+_transport_mode: str | None = None
 
 _EXT_TO_FORMAT = {'.csv': 'csv', '.tsv': 'tsv', '.json': 'json',
                   '.jsonl': 'jsonl', '.ndjson': 'jsonl'}
 _SUPPORTED_OUTPUT_FORMATS = ('csv', 'tsv', 'json', 'jsonl')
+# A bare file name: no separators, drive letters, '~' or leading dot.
+_OUTPUT_FILE_RE = re.compile(r"\w[\w .-]*\.(?:csv|tsv|json|jsonl|ndjson)", re.IGNORECASE)
+
 
 def _resolve_output_path(output_file: str) -> str:
-    """Resolve output_file to an absolute path.
+    """Return the path in output_dir for output_file, or raise ValueError if it is not allowed.
 
-    Absolute paths (after ~ expansion) are used as-is. Relative paths are
-    resolved against output_dir. The parent directory is created if missing.
+    output_file is chosen by the model, which text in query results can steer, so
+    it only names a new data file in output_dir. Creates nothing on disk.
     """
-    path = os.path.expanduser(output_file)
-    if not os.path.isabs(path):
-        path = os.path.join(output_dir, path)
-    path = os.path.abspath(path)
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    if _transport_mode != 'stdio':
+        raise ValueError("output_file is only available when the server runs locally over stdio")
+    if not _OUTPUT_FILE_RE.fullmatch(output_file):
+        raise ValueError(
+            "output_file must be a plain file name without a directory, ending in "
+            f"{', '.join(_EXT_TO_FORMAT)}; it is created in {output_dir}")
+    path = os.path.join(output_dir, output_file)
+    if os.path.lexists(path):
+        raise ValueError(f"output_file '{output_file}' already exists in {output_dir}; choose another name")
     return path
 
 
@@ -119,29 +118,34 @@ def _infer_output_format(path: str, fmt: str | None) -> str:
 
 
 def _write_result_to_file(result: ResultSet, path: str, fmt: str) -> None:
-    """Write a successful ResultSet to disk in the given format."""
+    """Write a successful ResultSet to a new file in the given format."""
     if not result.success or result.column_names is None or result.rows is None:
         raise ValueError("Cannot write empty or failed result to file.")
-    if fmt in ('csv', 'tsv'):
-        delim = '\t' if fmt == 'tsv' else ','
-        with open(path, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f, delimiter=delim)
-            writer.writerow(result.column_names)
-            for row in result.rows:
-                writer.writerow(row)
-    elif fmt == 'json':
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(
-                [dict(zip(result.column_names, row)) for row in result.rows],
-                f, default=str)
-    elif fmt == 'jsonl':
-        with open(path, 'w', encoding='utf-8') as f:
-            for row in result.rows:
-                f.write(json.dumps(dict(zip(result.column_names, row)), default=str))
-                f.write('\n')
-    else:
-        raise ValueError(
-            f"Unsupported format '{fmt}'. Use one of: {', '.join(_SUPPORTED_OUTPUT_FORMATS)}.")
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    # 'x' (O_EXCL) never overwrites a file and never follows a symlink at path.
+    with open(path, 'x', newline='' if fmt in ('csv', 'tsv') else None, encoding='utf-8',
+              opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+        try:
+            if fmt in ('csv', 'tsv'):
+                writer = csv.writer(f, delimiter='\t' if fmt == 'tsv' else ',')
+                writer.writerow(result.column_names)
+                writer.writerows(result.rows)
+            elif fmt == 'json':
+                json.dump(
+                    [dict(zip(result.column_names, row)) for row in result.rows],
+                    f, default=str)
+            elif fmt == 'jsonl':
+                for row in result.rows:
+                    f.write(json.dumps(dict(zip(result.column_names, row)), default=str))
+                    f.write('\n')
+            else:
+                raise ValueError(
+                    f"Unsupported format '{fmt}'. Use one of: {', '.join(_SUPPORTED_OUTPUT_FORMATS)}.")
+        except Exception:
+            # Do not leave a partial file, which would also block a retry with the same name.
+            f.close()
+            os.unlink(path)
+            raise
 
 # Get database client instance
 db_client = get_db_client()
@@ -152,47 +156,6 @@ query_profile_analytics_tools = QueryProfileAnalyticsTools(db_client)
 # Description suffix for tools, if default db is set
 description_suffix = f". Global default db is `{db_client.default_database}`; use set_session_db to override per session" \
     if db_client.default_database else ". Use set_session_db to set a per-session default database"
-
-# Directory where interactive HTML charts are written by query_and_plotly_chart
-# (format="html"). Defaults to the system temp dir.
-CHART_OUTPUT_DIR = os.environ.get("STARROCKS_CHART_OUTPUT_DIR", tempfile.gettempdir())
-
-# How plotly.js is included in HTML charts written by query_and_plotly_chart.
-# 'cdn' (default) keeps files small but needs network at view time; 'inline'/'true'
-# embeds plotly.js for fully offline use; 'directory' / 'false' also accepted (see
-# plotly write_html docs).
-def _resolve_include_plotlyjs(value):
-    v = str(value).strip().lower()
-    if v in ('inline', 'true', '1', 'yes'):
-        return True
-    if v in ('false', '0', 'no', 'none'):
-        return False
-    return v  # 'cdn', 'directory', or a path/URL passed straight to plotly
-
-CHART_INCLUDE_PLOTLYJS = _resolve_include_plotlyjs(
-    os.environ.get("STARROCKS_CHART_INCLUDE_PLOTLYJS", "cdn")
-)
-
-# Default output format for query_and_plotly_chart when the caller does not
-# pass `format`. One of: json | png | jpeg | html. Defaults to 'jpeg' (an
-# inline image; no file is written). Set to 'html' to always write an
-# interactive chart to STARROCKS_CHART_OUTPUT_DIR (plus an inline PNG preview).
-_SUPPORTED_CHART_FORMATS = ('json', 'png', 'jpeg', 'jpg', 'html')
-
-def _resolve_chart_default_format(value):
-    v = str(value).strip().lower()
-    if v not in _SUPPORTED_CHART_FORMATS:
-        logger.warning(
-            f"Ignoring invalid STARROCKS_CHART_DEFAULT_FORMAT={value!r}; "
-            f"falling back to 'jpeg'. Valid values: {', '.join(_SUPPORTED_CHART_FORMATS)}."
-        )
-        return 'jpeg'
-    return 'jpeg' if v == 'jpg' else v
-
-CHART_DEFAULT_FORMAT = _resolve_chart_default_format(
-    os.environ.get("STARROCKS_CHART_DEFAULT_FORMAT", "jpeg")
-)
-
 
 def _safe_session_id(ctx: Optional[Context]) -> Optional[str]:
     """Return ctx.session_id, or None when unavailable (e.g. no active request context)."""
@@ -335,16 +298,27 @@ def _get_table_details(db_name, table_name, limit=None):
 
 # tools
 
-@mcp.tool(description="Execute a SELECT query or commands that return a ResultSet. Set output_file to write the full result to disk instead of returning it inline (useful for large results)." + description_suffix)
+@mcp.tool(description="Execute a SELECT query or commands that return a ResultSet. Set output_file to write the full result to a local file instead of returning it inline (useful for large results; stdio transport only)." + description_suffix)
 def read_query(query: Annotated[str, Field(description="SQL query to execute")],
                db: Annotated[str|None, Field(description="database")] = None,
                output_file: Annotated[str|None, Field(
-                   description="If set, write the full result to this file and return only a summary + small preview inline. Relative paths resolve against STARROCKS_MCP_OUTPUT_DIR (default: ~/.mcp-server-starrocks/output/). Absolute paths (and ~) are used as-is. Format is inferred from the file extension (.csv, .tsv, .json, .jsonl, .ndjson) unless output_format is given. NOTE: the file is written on the server's filesystem, which may not be the client machine in remote/http deployments."
+                   description="If set, write the full result to a new file with this name and return only a summary + small preview inline. Must be a plain file name without a directory, ending in .csv, .tsv, .json, .jsonl or .ndjson; it is created in the server's output directory and the response gives its full path. Existing files are never overwritten. Only available when the server runs over stdio."
                )] = None,
                output_format: Annotated[str|None, Field(
-                   description="Override file format: csv|tsv|json|jsonl. If omitted, inferred from output_file extension; defaults to csv."
+                   description="Override file format: csv|tsv|json|jsonl. If omitted, inferred from the output_file extension."
                )] = None,
                ctx: Context = None) -> ToolResult:
+    if output_file:
+        # Before the query, so that a rejected file name does not cost a query run.
+        try:
+            resolved = _resolve_output_path(output_file)
+            fmt = _infer_output_format(resolved, output_format)
+        except ValueError as e:
+            logger.warning(f"Rejected output_file: {e}")
+            errmsg = f"{e}. The query was not run."
+            return ToolResult(content=[TextContent(type='text', text=f"Error: {errmsg}")],
+                              structured_content={'success': False, 'error_message': errmsg})
+
     logger.info(f"Executing read query: {query[:100]}{'...' if len(query) > 100 else ''}")
     result = db_client.execute(query, db=db, session_id=_safe_session_id(ctx))
     if not result.success:
@@ -357,8 +331,6 @@ def read_query(query: Annotated[str, Field(description="SQL query to execute")],
 
     if output_file:
         try:
-            resolved = _resolve_output_path(output_file)
-            fmt = _infer_output_format(resolved, output_format)
             _write_result_to_file(result, resolved, fmt)
         except Exception as e:
             logger.exception(f"Failed to write result to {output_file}")
@@ -369,13 +341,8 @@ def read_query(query: Annotated[str, Field(description="SQL query to execute")],
             )
 
         size = os.path.getsize(resolved)
-        warn = ""
-        if _transport_mode != 'stdio':
-            warn = (f"\nNOTE: MCP server transport is '{_transport_mode}'. "
-                    f"This file is written on the server's filesystem. "
-                    f"If the server is running on a remote machine, retrieve it from there.")
         preview = result.to_string(limit=2000)
-        text = (f"Wrote {rows_n} rows to {resolved} ({size} bytes, format={fmt}).{warn}\n"
+        text = (f"Wrote {rows_n} rows to {resolved} ({size} bytes, format={fmt}).\n"
                 f"Preview:\n{preview}")
         structured = result.to_dict()
         # full data is on disk now; drop bulky rows from the structured payload
@@ -511,186 +478,6 @@ def top_bad_tables(
         content=[TextContent(type='text', text=format_top_bad_tables_analysis(result))],
         structured_content=result,
     )
-
-def validate_plotly_expr(expr: str):
-    """
-    Validates a string to ensure it represents a single call to a method
-    of the 'px' object, without containing other statements or imports,
-    and ensures its arguments do not contain nested function calls.
-
-    Args:
-        expr: The string expression to validate.
-
-    Raises:
-        ValueError: If the expression does not meet the security criteria.
-        SyntaxError: If the expression is not valid Python syntax.
-    """
-    # 1. Check for valid Python syntax
-    try:
-        tree = ast.parse(expr)
-    except SyntaxError as e:
-        raise SyntaxError(f"Invalid Python syntax in expression: {e}") from e
-
-    # 2. Check that the tree contains exactly one top-level node (statement/expression)
-    if len(tree.body) != 1:
-        raise ValueError("Expression must be a single statement or expression.")
-
-    node = tree.body[0]
-
-    # 3. Check that the single node is an expression
-    if not isinstance(node, ast.Expr):
-        raise ValueError(
-            "Expression must be a single expression, not a statement (like assignment, function definition, import, etc.).")
-
-    # 4. Get the actual value of the expression and check it's a function call
-    expr_value = node.value
-    if not isinstance(expr_value, ast.Call):
-        raise ValueError("Expression must be a function call.")
-
-    # 5. Check that the function being called is an attribute lookup (like px.scatter)
-    if not isinstance(expr_value.func, ast.Attribute):
-        raise ValueError("Function call must be on an object attribute (e.g., px.scatter).")
-
-    # 6. Check that the attribute is being accessed on a simple variable name
-    if not isinstance(expr_value.func.value, ast.Name):
-        raise ValueError("Function call must be on a simple variable name (e.g., px.scatter, not obj.px.scatter).")
-
-    # 7. Check that the simple variable name is 'px'
-    if expr_value.func.value.id != 'px':
-        raise ValueError("Function call must be on the 'px' object.")
-
-    # Check positional arguments
-    for i, arg_node in enumerate(expr_value.args):
-        for sub_node in ast.walk(arg_node):
-            if isinstance(sub_node, ast.Call):
-                raise ValueError(f"Positional argument at index {i} contains a disallowed nested function call.")
-    # Check keyword arguments
-    for kw in expr_value.keywords:
-        for sub_node in ast.walk(kw.value):
-            if isinstance(sub_node, ast.Call):
-                keyword_name = kw.arg if kw.arg else '<unknown>'
-                raise ValueError(f"Keyword argument '{keyword_name}' contains a disallowed nested function call.")
-
-
-def one_line_summary(text: str, limit:int=100) -> str:
-    """Generate a one-line summary of the given text, truncated to the specified limit."""
-    single_line = ' '.join(text.split())
-    if len(single_line) > limit:
-        return single_line[:limit-3] + '...'
-    return single_line
-
-
-@mcp.tool(description="using sql `query` to extract data from database, then using python `plotly_expr` to generate a chart for UI to display" + description_suffix)
-def query_and_plotly_chart(
-        query: Annotated[str, Field(description="SQL query to execute")],
-        plotly_expr: Annotated[
-            str, Field(description="a one function call expression, with 2 vars binded: `px` as `import plotly.express as px`, and `df` as dataframe generated by query `plotly_expr` example: `px.scatter(df, x=\"sepal_width\", y=\"sepal_length\", color=\"species\", marginal_y=\"violin\", marginal_x=\"box\", trendline=\"ols\", template=\"simple_white\")`")],
-        format: Annotated[str, Field(description="chart output format: json | png | jpeg | html. 'html' writes an interactive Plotly file to disk and returns its path plus a PNG preview. Defaults to the STARROCKS_CHART_DEFAULT_FORMAT env var, or 'jpeg' if unset.")] = CHART_DEFAULT_FORMAT,
-        db: Annotated[str|None, Field(description="database")] = None,
-        ctx: Context = None,
-) -> ToolResult:
-    """
-    Executes an SQL query, creates a Pandas DataFrame, generates a Plotly chart
-    using the provided expression, and returns the chart as image content
-    along with optional text.
-
-    Args:
-        query: The SQL query string to execute.
-        plotly_expr: A Python string expression using 'px' (plotly.express)
-                     and 'df' (the DataFrame from the query) to generate a figure.
-                     Example: "px.scatter(df, x='col1', y='col2')"
-        format: chat output format, json|png|jpeg, default is jpeg
-        db: Optional database name to execute the query in.
-
-    Returns:
-        A list containing types.TextContent and types.ImageContent,
-        or just types.TextContent in case of an error or no data.
-    """
-    try:
-        logger.info(f'query_and_plotly_chart query:{one_line_summary(query)}, plotly:{one_line_summary(plotly_expr)} format:{format}, db:{db}')
-        result = db_client.execute(query, db=db, return_format="pandas", session_id=_safe_session_id(ctx))
-        errmsg = None
-        if not result.success:
-            errmsg = result.error_message
-        elif result.pandas is None:
-            errmsg = 'Query did not return data suitable for plotting.'
-        else:
-            df = result.pandas
-            if df.empty:
-                errmsg = 'Query returned no data to plot.'
-        if errmsg:
-            logger.warning(f"Query or data issue: {errmsg}")
-            return ToolResult(
-                content=[TextContent(type='text', text=f'Error: {errmsg}')],
-                structured_content={'success': False, 'error_message': errmsg},
-            )
-        # Validate and evaluate the plotly expression using px and df
-        local_vars = {'df': df}
-        validate_plotly_expr(plotly_expr)
-        fig : plotly.graph_objs.Figure = eval(plotly_expr, {"px": px}, local_vars)
-        if format == 'json':
-            # return json representation of the figure for front-end rendering
-            plot_json = json.loads(fig.to_json())
-            structured_content = result.to_dict()
-            structured_content['data'] = plot_json['data']
-            structured_content['layout'] = plot_json['layout']
-            summary = result.to_string()
-            return ToolResult(
-                content=[
-                    TextContent(type='text', text=f'{summary}\nChart Generated for UI rendering'),
-                ],
-                structured_content=structured_content,
-            )
-        elif format == 'html':
-            # Write a self-contained interactive chart to disk and return its path.
-            # How plotly.js is bundled is controlled by STARROCKS_CHART_INCLUDE_PLOTLYJS.
-            os.makedirs(CHART_OUTPUT_DIR, exist_ok=True)
-            fname = f"starrocks_chart_{int(time.time() * 1000)}.html"
-            fpath = os.path.join(CHART_OUTPUT_DIR, fname)
-            fig.write_html(fpath, include_plotlyjs=CHART_INCLUDE_PLOTLYJS, full_html=True)
-
-            content = [
-                TextContent(
-                    type='text',
-                    text=(
-                        f'dataframe data:\n{df}\n\n'
-                        f'Interactive chart written to: {fpath}\n'
-                        f'Open it in a browser for hover/zoom/pan: file://{fpath}'
-                    ),
-                ),
-            ]
-            structured_content = result.to_dict()
-            structured_content['html_path'] = fpath
-
-            # Also attach a static PNG preview so a chart shows inline in chat
-            # immediately. Requires kaleido; skipped gracefully if unavailable.
-            try:
-                img_bytes = fig.to_image(format='png', width=960, height=720)
-                content.append(Image(data=img_bytes, format='png').to_image_content())
-            except Exception as preview_err:
-                logger.warning(f'PNG preview skipped: {preview_err}')
-
-            return ToolResult(content=content, structured_content=structured_content)
-        else:
-            if not hasattr(fig, 'to_image'):
-                raise ToolError(f"The evaluated expression did not return a Plotly figure object. Result type: {type(fig)}")
-            if format == 'jpg':
-                format = 'jpeg'
-            img_bytes = fig.to_image(format=format, width=960, height=720)
-            structured_content = result.to_dict()
-            return ToolResult(
-                content=[
-                   TextContent(type='text', text=f'dataframe data:\n{df}\nChart generated but for UI only'),
-                   Image(data=img_bytes, format=format).to_image_content()
-                ],
-                structured_content=structured_content
-            )
-    except Exception as err:
-        return ToolResult(
-            content=[TextContent(type='text', text=f'Error: {err}')],
-            structured_content={'success': False, 'error_message': str(err)},
-        )
-
 
 @mcp.tool(description="Get an overview of a specific table: columns, sample rows (up to 3), and total row count. Uses cache unless refresh=true" + description_suffix)
 def table_overview(

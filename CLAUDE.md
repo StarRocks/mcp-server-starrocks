@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-StarRocks Official MCP Server - A bridge between AI assistants and StarRocks databases, built using FastMCP framework. Enables direct SQL execution, database exploration, data visualization, and schema introspection through the Model Context Protocol (MCP).
+StarRocks Official MCP Server - A bridge between AI assistants and StarRocks databases, built using FastMCP framework. Enables direct SQL execution, database exploration, and schema introspection through the Model Context Protocol (MCP).
 
 ## Development Commands
 
@@ -55,9 +55,6 @@ Connection management uses a global singleton pattern with automatic reconnectio
 2. **Overview Tools with Caching**:
    - `table_overview`: Get table schema, row count, and sample data (cached)
    - `db_overview`: Get overview of all tables in a database (uses table cache)
-   
-3. **Visualization Tool**:
-   - `query_and_plotly_chart`: Execute query and generate Plotly charts from results
 
 ### Resource Endpoints
 
@@ -91,8 +88,8 @@ Environment variables for database connection:
 
 ### Security
 - SQL injection prevention through parameterized queries and backtick escaping
-- Plotly expressions are validated using AST parsing to prevent code injection
-- Limited `eval()` usage with restricted scope for chart generation
+- Never `eval()` tool arguments: they come from the model, which query results can steer
+- `read_query`'s `output_file` is stdio-only and names a new file in `STARROCKS_MCP_OUTPUT_DIR`; it never overwrites or takes a path
 
 ### Async Patterns
 - Tools are defined as async functions even though database operations are synchronous
