@@ -1,5 +1,22 @@
 # StarRocks MCP Server Release Notes
 
+## Unreleased
+
+### Security
+
+1. **Remove the `query_and_plotly_chart` tool**
+   - It evaluated the caller's `plotly_expr` as Python, and the validation could be bypassed to run arbitrary code in the server process (#63). Affects 0.1.2 to 0.4.0
+   - The `plotly` and `kaleido` dependencies are removed
+
+2. **Restrict `output_file` in `read_query`** (#60)
+   - Available only with the `stdio` transport
+   - Takes a plain file name, created in `STARROCKS_MCP_OUTPUT_DIR`; paths are refused and existing files are never overwritten
+   - `output_file` was not part of any earlier release
+
+### Breaking Changes
+
+- `query_and_plotly_chart` is gone. Use `read_query` and draw the chart in the client
+
 ## Version 0.4.0
 
 ### Enhancements
