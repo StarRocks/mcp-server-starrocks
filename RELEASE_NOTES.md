@@ -1,21 +1,79 @@
 # StarRocks MCP Server Release Notes
 
-## Unreleased
+## Version 0.5.0
+
+This release fixes a remote code execution vulnerability that affects versions 0.1.2 to 0.4.0. Upgrading is strongly recommended.
 
 ### Security
 
-1. **Remove the `query_and_plotly_chart` tool**
-   - It evaluated the caller's `plotly_expr` as Python, and the validation could be bypassed to run arbitrary code in the server process (#63). Affects 0.1.2 to 0.4.0
-   - The `plotly` and `kaleido` dependencies are removed
+1. **Remove the `query_and_plotly_chart` tool** (PR #69, fixes #63)
+   - It evaluated the caller's `plotly_expr` as Python, and the validation could be bypassed to run arbitrary code in the server process. Affects 0.1.2 to 0.4.0
+   - The `plotly` and `kaleido` dependencies are removed, which makes the installation much smaller
 
-2. **Restrict `output_file` in `read_query`** (#60)
+2. **Restrict `output_file` in `read_query`** (PR #69, fixes #60)
    - Available only with the `stdio` transport
    - Takes a plain file name, created in `STARROCKS_MCP_OUTPUT_DIR`; paths are refused and existing files are never overwritten
-   - `output_file` was not part of any earlier release
+   - `output_file` is new in this release; no earlier release is affected
+
+3. **Validate identifiers, proc paths and query IDs before building SQL** (PR #49, fixes #33)
+   - Thanks to @AmirF194 for the contribution
+
+4. **Stop allowing credentials with wildcard CORS origins** (PR #50, fixes #31)
+   - Set `STARROCKS_CORS_ALLOWED_ORIGINS` to a list of origins to allow credentials for those origins only
+   - Thanks to @AmirF194 for the contribution
+
+Thanks to the people who reported these issues:
+
+- `query_and_plotly_chart`:
+  - Dilanka Kaushal Hewage ([@r3vpwnx](https://github.com/r3vpwnx)), #63
+  - [Dmitry Sergeev](https://github.com/SergeevDmitry), found with [mcp-scanner](https://github.com/devlab-group/mcp-scanner)
+  - Aman Verma (WSU), Swarn Priya (WSU), Peng Gao (VT) and Basavesh Ammanaghatta Shivakumar (WSU)
+  - Syed Anas Mohiuddin, who flagged the `eval()` as a hardening concern
+- `output_file`:
+  - Syed Anas Mohiuddin
+  - [@niananto](https://github.com/niananto), #60
+
+### Enhancements
+
+1. **HTTP client authentication** (PR #64)
+   - `FASTMCP_SERVER_AUTH` and the matching provider variables configure authentication of MCP HTTP clients. It is off by default; enable it for any server reachable by others
+   - Thanks to @mfroembgen for the contribution
+
+2. **Per-user authentication modes**
+   - `STARROCKS_AUTH_MODE=oauth2`: each MCP session signs in as its own StarRocks user through an identity provider (PR #62). Thanks to @siuwons for the contribution
+   - `STARROCKS_AUTH_MODE=impersonate`: each call runs as the authenticated MCP caller with `EXECUTE AS` (PR #66, closes #65). Thanks to @ghanwatsachin-svg for the contribution
+
+3. **TLS/SSL options for StarRocks connections** (PR #40)
+   - `STARROCKS_SSL_*` for the MySQL protocol and `STARROCKS_FE_ARROW_FLIGHT_SQL_USE_TLS` for Arrow Flight SQL
+   - Thanks to @hongkunxu for the contribution
+
+4. **New analysis tools**: `top_hot_tables` (PR #45), `top_bad_tables` (PR #46) and `analyze_slow_queries_topn` (PR #48)
+   - Thanks to @zhaohehuhu for the contributions
+
+5. **Save large results to a file**: `output_file` and `output_format` in `read_query` (commit ae539b0), with the restrictions described above
+
+6. **Per-session default database**: new `set_session_db` tool (commit 6fd13ce)
+
+7. **Read the password from a file or systemd credential on Linux** (PR #51)
+   - Thanks to @airene for the contribution
+
+8. **Dockerfile for running the server in Streamable HTTP mode** (PR #53)
+   - Thanks to @hongkunxu for the contribution
+
+### Bug Fixes
+
+1. **Fix startup failure with FastMCP 4.x** (PR #55, fixes #54)
+   - The requirement is now `fastmcp>=2.14.0,<5`
+
+2. **Make `STARROCKS_QUERY_TIMEOUT` bound query reads** (PR #52, fixes #35)
+   - Thanks to @AmirF194 for the contribution
+
+3. **Fix MCP sessions changing each other's current database** (commit 6fd13ce)
 
 ### Breaking Changes
 
-- `query_and_plotly_chart` is gone. Use `read_query` and draw the chart in the client
+- `query_and_plotly_chart` is removed. Use `read_query` and draw the chart in the client
+- Python 3.11 or newer is required (previously 3.10)
 
 ## Version 0.4.0
 

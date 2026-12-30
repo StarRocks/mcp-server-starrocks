@@ -103,8 +103,8 @@ docker build -t mcp-server-starrocks:local .
 Build and push a versioned image:
 
 ```bash
-docker build -t <registry>/<namespace>/mcp-starrocks:0.4.0 .
-docker push <registry>/<namespace>/mcp-starrocks:0.4.0
+docker build -t <registry>/<namespace>/mcp-starrocks:0.5.0 .
+docker push <registry>/<namespace>/mcp-starrocks:0.5.0
 ```
 
 Start the server in Streamable HTTP mode:
